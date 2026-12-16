@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcode-compress"
+version = "0.1.0"
+description = "Compress G-code for Marlin's binary file transfer: faster uploads over WiFi or serial"
+readme = "README.md"
+license = "LGPL-2.1-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "David Buezas" }]
+keywords = ["gcode", "marlin", "3d-printing", "compression", "esp3d"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C",
+  "Topic :: Printing",
+]
+
+[project.scripts]
+gcode-compress = "gcode_compress.cli:main"
+
+[project.urls]
+Source = "https://github.com/dbuezas/gcode-compress"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gcode_compress = ["*.c", "*.h"]
+
+[tool.cibuildwheel]
+build = "cp39-*"           # one abi3 wheel per platform serves every Python from 3.9
+test-requires = "pytest"
+test-command = "pytest {project}/tests"
