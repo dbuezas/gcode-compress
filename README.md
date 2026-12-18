@@ -4,14 +4,16 @@ Compresses G-code for Marlin's binary file transfer (`M28 B1`), so an upload ove
 fraction of the time. Marlin decodes it while it writes the file: the file on the SD card is the original
 G-code, byte for byte.
 
-| 3DBenchy, 3.66 MB of G-code         | size    |
+| 3DBenchy                            | size    |
 |-------------------------------------|---------|
-| deflate 15 + G-code delta (default) | 594 KB  |
-| heatshrink 13 + G-code delta        | 710 KB  |
-| G-code delta alone                  | 984 KB  |
-| heatshrink 8 alone                  | 1690 KB |
+| uncompressed G-code                 | 3663 KB |
+| heatshrink 13                       | 1331 KB |
+| deflate 15                          | 977 KB  |
+| G-code delta                        | 984 KB  |
+| G-code delta + heatshrink 13        | 705 KB  |
+| G-code delta + deflate 15 (default) | 594 KB  |
 
-It takes about 0.05 s for Benchy. Before it writes anything, it decodes the data the way Marlin does and
+On a MacBook Air M5 it takes about 0.05 s for Benchy. Before it writes anything, it decodes the data the way Marlin does and
 compares it with the original. If they differ, it fails, and the slicer sends nothing.
 
 The printer needs a Marlin with `BINARY_FILE_TRANSFER` and the decoders for the format (deflate, heatshrink,
