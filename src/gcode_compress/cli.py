@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import CheckFailed, NATIVE, compress, is_compressed, __version__
+from . import CheckFailed, compress, is_compressed, __version__
 
 
 def main(argv=None):
@@ -28,7 +28,7 @@ def main(argv=None):
   p.add_argument('--window', type=int, help='window bits: deflate 9-15 (default 15), heatshrink 4-15 (default 13)')
   p.add_argument('--lookahead', type=int, help='heatshrink lookahead bits, 3 to window - 1 (default 5, 4 for window 8 or less)')
   p.add_argument('--delta', action=argparse.BooleanOptionalAction, default=True, help='G-code delta data first (default on)')
-  p.add_argument('--version', action='version', version=f'%(prog)s {__version__} ({"C" if NATIVE else "pure Python"})')
+  p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
   p.add_argument('input')
   p.add_argument('output', nargs='?')
   a = p.parse_args(argv)

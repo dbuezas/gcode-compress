@@ -26,8 +26,8 @@ cannot take a format refuses the upload and says which option to change.
 pipx install gcode-compress      # or: uv tool install gcode-compress, or: pip install gcode-compress
 ```
 
-There are ready-built wheels for Windows, macOS and Linux (x86-64 and ARM). Elsewhere, pip builds the C
-module from source, or, with no C compiler, installs the same code in pure Python (about 15 times slower).
+There are ready-built wheels for Windows, macOS and Linux (x86-64 and ARM, also 32-bit ARM such as a
+Raspberry Pi, and musl such as Alpine). Elsewhere, pip builds the C module from source: it needs a C compiler.
 
 ## Use it in a slicer
 

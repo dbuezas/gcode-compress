@@ -1,5 +1,5 @@
 /*
-  _native - the C encoders and decoders for Python. The same functions are in _pure.py, in Python.
+  _native - the C encoders and decoders for Python.
 
   This code is free software; you can redistribute it and/or
   modify it under the terms of the GNU Lesser General Public

@@ -2,13 +2,8 @@ import random
 
 import pytest
 
-from gcode_compress import _pure, compress, CheckFailed
+from gcode_compress import _native, compress, CheckFailed
 import gcode_compress
-
-try:
-  from gcode_compress import _native
-except ImportError:
-  _native = None
 
 
 def sample_gcode(lines=4000, seed=1):
@@ -46,33 +41,16 @@ def test_compress_checks(case):
   assert len(out) < len(TEXT)
 
 
-@pytest.mark.skipif(_native is None, reason='no C module')
-def test_native_equals_pure():
-  d = _native.delta_encode(TEXT)
-  assert d == _pure.delta_encode(TEXT)
-  assert _native.delta_decode(d, len(TEXT)) == _pure.delta_decode(d, len(TEXT)) == TEXT
-  for W, L in [(13, 5), (8, 4), (4, 3), (15, 9)]:
-    h = _native.heatshrink_encode(d, W, L)
-    assert h == _pure.heatshrink_encode(d, W, L)
-    assert _native.heatshrink_decode(h, W, L, len(d)) == _pure.heatshrink_decode(h, W, L, len(d)) == d
-
-
-def test_pure_compress(monkeypatch):
-  monkeypatch.setattr(gcode_compress, '_codec', _pure)
-  for case in CASES: compress(TEXT, *case)
-
-
 def test_bad_data_is_none():
-  for codec in [c for c in (_pure, _native) if c]:
-    assert codec.delta_decode(b'\x45\x01', 100) is None   # slot 5 has no template
-    assert codec.delta_decode(b'\x00' + b'x' * 50 + b'\n', 10) is None
-    assert codec.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
+  assert _native.delta_decode(b'\x45\x01', 100) is None   # slot 5 has no template
+  assert _native.delta_decode(b'\x00' + b'x' * 50 + b'\n', 10) is None
+  assert _native.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
 
 
 def test_check_fails_on_a_bad_encoder(monkeypatch):
   class Broken:
-    delta_encode = staticmethod(lambda t: _pure.delta_encode(t)[:-1])
-    delta_decode = staticmethod(_pure.delta_decode)
+    delta_encode = staticmethod(lambda t: _native.delta_encode(t)[:-1])
+    delta_decode = staticmethod(_native.delta_decode)
   monkeypatch.setattr(gcode_compress, '_codec', Broken)
   with pytest.raises(CheckFailed): compress(TEXT)
 

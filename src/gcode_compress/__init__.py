@@ -16,12 +16,7 @@ an encoder must stop the upload, not spoil a print.
 """
 import zlib
 
-try:
-  from . import _native as _codec
-  NATIVE = True
-except ImportError:
-  from . import _pure as _codec
-  NATIVE = False
+from . import _native as _codec
 
 __version__ = '0.1.0'
 
