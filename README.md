@@ -17,8 +17,16 @@ On a MacBook Air M5 it takes about 0.05 s for Benchy. Before it writes anything,
 compares it with the original. If they differ, it fails, and the slicer sends nothing.
 
 The printer needs a Marlin with `BINARY_FILE_TRANSFER` and the decoders for the format (deflate, heatshrink,
-G-code delta), and a host that sends the file with that protocol (e.g. ESP3D's `/upload_serial`). A Marlin that
-cannot take a format refuses the upload and says which option to change.
+G-code delta), and a host that sends the file with that protocol. A Marlin that cannot take a format refuses the
+upload and says which option to change.
+
+Hosts that send it:
+
+- ESP3D (WiFi): its `/upload_serial` upload.
+- USB or serial: Marlin's `buildroot/share/scripts/MarlinBinaryProtocol.py`
+  (`python MarlinBinaryProtocol.py /dev/ttyUSB0 file.gcode --baud=250000`).
+- Not OctoPrint itself: it sends files to the SD card as text (`M28`), so a compressed file would arrive as
+  garbage.
 
 ## Install
 
