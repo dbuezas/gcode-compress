@@ -18,7 +18,7 @@ import zlib
 
 from . import _native as _codec
 
-__version__ = '0.1.0'
+__version__ = '0.1.1'
 
 MAGIC = b'\x00GC'
 HEADER_SIZE = 7

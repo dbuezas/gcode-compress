@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gcode-compress"
-version = "0.1.0"
+version = "0.1.1"
 description = "Compress G-code for Marlin's binary file transfer: faster uploads over WiFi or serial"
 readme = "README.md"
 license = "LGPL-2.1-or-later"
