@@ -34,7 +34,3 @@ gcode_compress = ["*.c", "*.h"]
 build = "cp39-*"           # one abi3 wheel per platform serves every Python from 3.9
 test-requires = "pytest"
 test-command = "pytest {project}/tests"
-
-[tool.cibuildwheel.linux]
-archs = ["auto64", "auto32"]   # auto32: armv7l (e.g. a Raspberry Pi with a 32-bit OS) on the ARM runner
-skip = "*i686"                 # pip in the i686 container could not resolve pypi.org
