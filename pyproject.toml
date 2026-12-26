@@ -36,4 +36,5 @@ test-requires = "pytest"
 test-command = "pytest {project}/tests"
 
 [tool.cibuildwheel.linux]
-archs = ["auto64", "auto32"]   # auto32: armv7l (e.g. a Raspberry Pi with a 32-bit OS) on the ARM runner, i686 on x86-64
+archs = ["auto64", "auto32"]   # auto32: armv7l (e.g. a Raspberry Pi with a 32-bit OS) on the ARM runner
+skip = "*i686"                 # pip in the i686 container could not resolve pypi.org
