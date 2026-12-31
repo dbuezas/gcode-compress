@@ -2,7 +2,7 @@
 # dependencies = ["gcode-compress>=0.1"]
 # [tool.orcaslicer.plugin]
 # name = "gcode-compress"
-# description = "Compress G-code uploads for Marlin's binary file transfer (deflate 15 + G-code delta): Benchy 3.7 MB -> 0.6 MB"
+# description = "Compress G-code uploads for Marlin's binary file transfer (G-code delta + heatshrink 13): Benchy 3.7 MB -> 0.7 MB"
 # author = "David Buezas"
 # version = "0.1.2"
 # ///
@@ -17,7 +17,7 @@ import gcode_compress
 
 
 # the arguments of gcode_compress.compress(). null: the default of that compressor
-DEFAULTS = {'compressor': 'deflate', 'window': None, 'lookahead': None, 'delta': True}
+DEFAULTS = {'compressor': 'heatshrink', 'window': None, 'lookahead': None, 'delta': True}
 
 
 class GcodeCompress(orca.slicing.SlicingPipelineCapabilityBase):

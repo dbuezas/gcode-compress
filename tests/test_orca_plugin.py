@@ -43,12 +43,12 @@ def run(tmp_path, monkeypatch):
 def test_defaults(run):
   for config in ('{}', run.defaults):   # before and after they were saved
     status, _, out = run(config)
-    assert status == 'success' and out[:7] == b'\x00GCD\x0f\x00\x01'
+    assert status == 'success' and out[:7] == b'\x00GCH\x0d\x05\x01'
 
 
 @pytest.mark.parametrize('config, header', [
   ({'compressor': 'none'}, b'\x00GCN\x00\x00\x01'),
-  ({'delta': False}, b'\x00GCD\x0f\x00\x00'),
+  ({'delta': False}, b'\x00GCH\x0d\x05\x00'),
   ({'compressor': 'heatshrink', 'window': 8}, b'\x00GCH\x08\x04\x01'),
 ])
 def test_options(run, config, header):

@@ -22,10 +22,10 @@ from . import CheckFailed, compress, is_compressed, __version__
 def main(argv=None):
   p = argparse.ArgumentParser(prog='gcode-compress', description=__doc__.split('\n\n')[0],
                               formatter_class=argparse.RawDescriptionHelpFormatter,
-                              epilog='The defaults give the smallest files. A Marlin that cannot take them refuses '
-                                     'the upload and says which option to change.')
-  p.add_argument('--compressor', choices=['deflate', 'heatshrink', 'none'], default='deflate')
-  p.add_argument('--window', type=int, help='window bits: deflate 9-15 (default 15), heatshrink 4-15 (default 13)')
+                              epilog='A Marlin that cannot take the defaults refuses the upload and says which '
+                                     'option to change.')
+  p.add_argument('--compressor', choices=['heatshrink', 'none'], default='heatshrink')
+  p.add_argument('--window', type=int, help='heatshrink window bits, 4-15 (default 13)')
   p.add_argument('--lookahead', type=int, help='heatshrink lookahead bits, 3 to window - 1 (default 5, 4 for window 8 or less)')
   p.add_argument('--delta', action=argparse.BooleanOptionalAction, default=True, help='G-code delta data first (default on)')
   p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
