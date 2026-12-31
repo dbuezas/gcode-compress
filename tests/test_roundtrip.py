@@ -30,7 +30,7 @@ def sample_gcode(lines=4000, seed=1):
 
 
 TEXT = sample_gcode()
-CASES = [('heatshrink', None, None, True),
+CASES = [(None, None, None, True), ('heatshrink', None, None, True),
          ('heatshrink', 8, None, False), ('heatshrink', 15, 9, True), ('none', None, None, True)]
 
 
@@ -41,31 +41,67 @@ def test_compress_checks(case):
   assert len(out) < len(TEXT)
 
 
+def delta(text):
+  data = _native.delta_encode(text)
+  assert _native.delta_decode(data, len(text)) == text
+  return data
+
+
 def test_bad_data_is_none():
-  assert _native.delta_decode(b'\xd2\x05\x33', 100) is None        # slot 5 has no template
-  assert _native.delta_decode(b'\xd2\xa0\x32' + b'x' * 50, 10) is None  # more than fits
-  assert _native.delta_decode(b'\x00G28\n', 100) is None           # the format of version 0.2
+  assert _native.delta_decode(b'\xd3\x05', 100) is None                   # slot 5 has no template
+  assert _native.delta_decode(b'\xd3\xe2\x32' + b'x' * 50, 10) is None    # more than fits
+  assert _native.delta_decode(b'\xd3\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
+  assert _native.delta_decode(b'\xd3\xff', 100) is None                   # no such record
+  assert _native.delta_decode(b'\xd2\xa0\x04G28\n', 100) is None          # the format of version 0.3
   assert _native.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
 
 
 def test_delta_records():
-  text = b'G1 X1.501\nG1 X2.75\nG1 X-2.75\nM84\nG28'
-  data = _native.delta_encode(text)
-  assert data[:1] == b'\xd2' and data.endswith(b'\xa0\x07M84\nG28')
-  assert b'\x7f' in data                                # X changes its sign
-  assert _native.delta_decode(data, len(text)) == text
+  assert delta(b'') == b'\xd3'
+  assert delta(b'M84\nG28') == b'\xd3\xe2\x07M84\nG28'                      # text, no '\n' at the end
+  # a line that comes again: a template in slot 0 or higher, then runs of 24, 6 and more lines
+  assert len(delta(b'G28\n' * 1000)) < 60
 
 
-@pytest.mark.parametrize('n', [0, 1, 49, 50, 51, 76, 77, 78, 176, 4949, 4950, 4951, 7649, 7650, 494949, 4949494949, 4949494950, 9999999999, 99999999999])
+@pytest.mark.parametrize('eol', [b'\n', b'\r\n'])
+def test_thumbnail(eol):
+  r = random.Random(3)
+  digits = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  text = b''.join(b'; ' + bytes(r.choice(digits) for _ in range(n)) + eol for n in [78] * 50 + [80, 81, 77, 76, 20, 5])
+  assert len(delta(text)) < 0.8 * len(text)
+
+
+@pytest.mark.parametrize('relative', [False, True])
+def test_e_from_the_length(relative):
+  r = random.Random(5)
+  x = y = 100000; e = 0; out = []
+  for _ in range(3000):
+    dx, dy = r.randint(-9000, 9000), r.randint(-9000, 9000)
+    x += dx; y += dy; d = round((dx * dx + dy * dy) ** .5 * 3.3)
+    e = d if relative else e + d
+    out.append(b'G1 X%.3f Y%.3f E%.5f\n' % (x / 1000, y / 1000, e / 100000))
+  assert len(delta(b''.join(out))) < 6 * 3000   # 4 bytes for X and Y, 1 or 2 for E
+
+
+@pytest.mark.parametrize('n', [0, 1, 63, 64, 65535, 65536, 131071, 1 << 20, 494949, 134217727, 2147480000, 2147480001, 4949494949, 9999999999, 99999999999])
 def test_big_differences(n):
-  text = b''.join(b'M0 P%d\nM0 P-%d\n' % (k, k) for k in (0, n, 0, n, n - 1, 1, n, 50, n))
-  assert _native.delta_decode(_native.delta_encode(text), len(text)) == text
+  delta(b''.join(b'M0 P%d\nM0 P-%d\n' % (k, k) for k in (0, n, 0, n, n - 1, 1, n, 50, n)))
+  delta(b''.join(b'G1 X%d Y-%d E%d\n' % (k, k, k) for k in (0, n, 0, n, n - 1, 1, n, 50, n) * 9))
 
 
-@pytest.mark.parametrize('step, size', [(1, 1), (49, 1), (50, 1), (76, 1), (77, 2), (-50, 1), (-51, 2), (7649, 2), (7650, 3)])
-def test_value_sizes(step, size):
-  packed = [len(_native.delta_encode(b''.join(b'G1 X%d\n' % (100000 + d) for d in v))) for v in ((0, 0), (0, step))]
-  assert packed[1] - packed[0] == size - 1
+def test_odd_numbers():
+  odd = [b'-0', b'-0.0', b'.5', b'-.5', b'007', b'1.', b'0', b'00.10', b'0.5', b'-0.001', b'99.999', b'1e5', b'--1', b'1.2.3', b'0.500']
+  r = random.Random(9)
+  delta(b''.join(b'G1 X%s Y%s E%s F%s\n' % tuple(r.choice(odd) for _ in range(4)) for _ in range(3000)))
+
+
+def test_damaged_data():
+  """any answer is good, but no crash"""
+  r, data = random.Random(4), _native.delta_encode(TEXT)
+  for _ in range(300):
+    bad = bytearray(data)
+    for _ in range(3): bad[r.randrange(1, len(bad))] = r.randrange(256)
+    _native.delta_decode(bytes(bad), len(TEXT))
 
 
 @pytest.mark.parametrize('seed', range(40))
@@ -74,6 +110,10 @@ def test_random_lines(seed):
   lines = [bytes(r.choice(b'GMXYE;. -\x01\r0123456789.') for _ in range(r.randint(0, 40))) + b'\n' for _ in range(60)]
   text = b''.join(r.choice(lines) for _ in range(600))[:r.randint(0, 20000)]
   assert _native.delta_decode(_native.delta_encode(text), len(text)) == text
+
+
+def test_defaults():
+  assert compress(TEXT)[3:7] == b'N\0\0\1' and compress(TEXT, delta=False)[3:7] == b'H\x0d\x05\0' and compress(TEXT, window=9)[3:7] == b'H\x09\x05\1'
 
 
 def test_check_fails_on_a_bad_encoder(monkeypatch):

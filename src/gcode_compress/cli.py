@@ -24,7 +24,8 @@ def main(argv=None):
                               formatter_class=argparse.RawDescriptionHelpFormatter,
                               epilog='A Marlin that cannot take the defaults refuses the upload and says which '
                                      'option to change.')
-  p.add_argument('--compressor', choices=['heatshrink', 'none'], default='heatshrink')
+  p.add_argument('--compressor', choices=['heatshrink', 'none'],
+                 help='after G-code delta (default none; heatshrink with --no-delta, --window or --lookahead)')
   p.add_argument('--window', type=int, help='heatshrink window bits, 4-15 (default 13)')
   p.add_argument('--lookahead', type=int, help='heatshrink lookahead bits, 3 to window - 1 (default 5, 4 for window 8 or less)')
   p.add_argument('--delta', action=argparse.BooleanOptionalAction, default=True, help='G-code delta data first (default on)')

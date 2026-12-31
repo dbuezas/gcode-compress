@@ -4,30 +4,38 @@
   when it prints back exactly as it was.
 
   A line with numbers is a template (the line with each number taken out) and its numbers. G-code repeats a few
-  templates ("G1 X# Y# E#", ";WIDTH:#", "G1 F#"), and each number is close to the same number in the last line of
-  its template, so most lines take a few bytes.
+  templates ("G1 X# Y# E#", ";WIDTH:#", "G1 F#"), and each number is close to the same number in the line before. The
+  differences go into bit fields: each template has up to 7 layouts, with the widths that suit its lines best. A
+  slicer's E grows with the length of the move, so Marlin works out E from X and Y, and only what is left is sent.
 
-  The work is here, not in Marlin: differences come in pairs of decimal digits, so Marlin adds and copies text, and
-  never converts a number. And this side decides which templates Marlin keeps, and where in its memory. It knows
-  the whole file, so it drops the one that is needed again last.
+  The hard work is here, not in Marlin. This side knows the whole file: it picks the layouts, which templates Marlin
+  keeps, and where in its memory. It drops the one that is needed again last.
 
-  The data starts with 0xD2. Then records:
-    0x00-0x7F, values    1 to 8 lines of one template: bits 0-3 its slot, bits 4-6 the lines minus 1
-    0x80 + slot, place, template, formats
-                         a new template for a slot, at place * 4 in the 1024 bytes that Marlin has for them. What
-                         was there, or in this slot, is gone. template: the line up to and including '\n', each number
-                         replaced by a 0x01 byte; 1 to 6 numbers, at most 32 bytes. Its numbers start at 0
-    0x90 + slot, k, format
-                         number k (from 0) of a template gets another format, and starts at 0 again
-    0xA0, n, n bytes     text as it is
-  Value: the difference to the same number in the last line of this template, counted in units of its last decimal,
-  without the sign of the number. In pairs of decimal digits, the last two first: each byte is the pair, -50 to 49
-  (the last byte of a value: -50 to 76), plus 50; bit 7 is set when another pair follows. 0x7F before that: the
-  number changes its sign, and starts at 0.
-  Format: bits 0-3 decimals (0-9); bit 4 "trim": no zeros at the end of the decimals, and no '.' without
-  decimals (170.340 -> "170.34", 2.000 -> "2"); bit 5 "no leading zero": ".5" for 0.5; bit 6: negative.
+  The data starts with 0xD3. Then records:
+    0x00-0xDF, lines     1, 2, 3, 4, 6, 10 or 24 lines (bits 5-7: which of these) from the template in slot (bits 0-4) on.
+                         After a line comes one of the template that this one names as its follower
+    0xE0, slot, place, follower, layouts, text; and with numbers: formats, move, second, widths
+                         a new template for a slot, at place * 4 in the 1152 bytes that Marlin has for them.
+                         What was there, or in this slot, is gone.
+                         text: the line up to and including '\n', each number replaced by a 0x01 byte; at most 64 bytes
+                         and 6 numbers. move: number X (Y comes next) + 8 * number E, or 0xFF. second: a bit for each
+                         layout. widths: 1 to 17 bits for each number, for each of the up to 7 layouts
+    0xE1, slot, k, format   number k (from 0) of a template gets another format
+    0xE2, n, n bytes     text as it is
+    0xE3, n, bytes       a line "; ", n (bits 0-6) base64 characters as 6 bits each, highest first, and "\n" (bit 7: "\r\n")
+  Format: bits 0-3 decimals (0-9); bit 4 "trim": no zeros at the end of the decimals, and no '.' without decimals
+  (170.340 -> "170.34", 2.000 -> "2"); bit 5 "no leading zero": ".5" for 0.5; bit 6 shared: X, Y or E, by the letter before
+  it, else a number of this template; bit 7: it starts at 0 in every line (relative E).
+  Line: the difference of each number to its last value, in units of its last decimal (for a number below 0: of its size).
+    With layouts, a bit field, lowest bits first, up to a whole byte: 3 bits which layout, then the signed differences in its widths.
+    A layout that is not there: the rest of that byte is not used, and bytes follow, as without layouts:
+    7 bits each, the lowest first, bit 7: more; less half of what so many bits can hold.
+  In a layout of a move X and Y are (if its bit in `second` is set) the differences to the dx and dy of the last move, and E
+    is the difference to length * factor. All of this in 17 bits, more is cut off. A move as bytes has its differences as they
+    are; one that needs more than 17 bits counts as 0 here. Length: get_length() in gcode_delta.c, / 2^shift.
+    Then, if E grows, and by 8 or more less or more than length * factor, and shift < 10: factor = E's difference / length.
+  At the start all numbers, dx, dy and the factor are 0.
   The digits right after the letter that starts a line are part of the template ("G1", "M104").
-  In Marlin's memory a template takes 1 byte, its text, and 14 bytes for each number.
 
   This code is free software; you can redistribute it and/or
   modify it under the terms of the GNU Lesser General Public

@@ -4,14 +4,14 @@ Compresses G-code for Marlin's binary file transfer (`M28 B1`), so an upload ove
 fraction of the time. Marlin decodes it while it writes the file: the file on the SD card is the original
 G-code, byte for byte.
 
-| 3DBenchy                               | size    |
-|----------------------------------------|---------|
-| uncompressed G-code                    | 3627 KB |
-| heatshrink 13                          | 1448 KB |
-| G-code delta                           | 864 KB  |
-| G-code delta + heatshrink 13 (default) | 702 KB  |
+| 3DBenchy                       | size    |      |
+|--------------------------------|---------|------|
+| uncompressed G-code            | 3627 KB |      |
+| heatshrink 13                  | 1448 KB | 2.5x |
+| **G-code delta (default)**     | 532 KB  | 6.8x |
+| G-code delta + heatshrink 13   | 492 KB  | 7.4x |
 
-On a MacBook Air M5 it takes about 0.05 s for Benchy. Before it writes anything, it decodes the data the way Marlin does and
+It takes a fraction of a second. Before it writes anything, it decodes the data the way Marlin does and
 compares it with the original. If they differ, it fails, and the slicer sends nothing.
 
 The printer needs a Marlin with `BINARY_FILE_TRANSFER` and the decoders for the format (heatshrink, G-code
@@ -60,10 +60,10 @@ It compresses uploads with the default options. To change them, edit the plugin'
 dialog. They are the same as the [command's](#options), and `null` means the default:
 
 ```json
-{ "compressor": "heatshrink", "window": null, "lookahead": null, "delta": true }
+{ "compressor": null, "window": null, "lookahead": null, "delta": true }
 ```
 
-With a fast connection, such as SPI and good WiFi, `"compressor": "none"` (G-code delta alone) is nearly as fast.
+Until version 0.3 the default was `"compressor": "heatshrink"`. A configuration saved then keeps it.
 
 ### Other slicers
 
@@ -74,12 +74,15 @@ it cannot run there.
 ## Options
 
 ```
---compressor=heatshrink|none   default heatshrink
+--compressor=heatshrink|none   after G-code delta. Default none; heatshrink with --no-delta, --window or --lookahead
 --window=N        heatshrink window bits, 4-15 (default 13).
                   Marlin needs at least this window: BINARY_FILE_TRANSFER_HEATSHRINK_WINDOW (8 if not set)
 --lookahead=N     heatshrink lookahead bits, 3 to window - 1 (default 5, 4 for window 8 or less)
 --delta | --no-delta   G-code delta data first (default --delta): needs BINARY_FILE_TRANSFER_GCODE_DELTA
 ```
+
+Heatshrink after G-code delta makes big files 7 to 10% smaller and small ones up to two thirds, but Marlin needs 8 KB more
+RAM and a third more time to decode. It is for slow connections, such as USB at 250000 baud.
 
 ## The format
 
@@ -88,16 +91,16 @@ the window and lookahead bits (0 if none), 1 for G-code delta data (else 0). The
 header, puts the format in the OPEN packet, and sends the data as it is.
 
 - G-code delta ([gcode_delta.h](src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
-  without its numbers) and the differences of its numbers, in pairs of decimal digits: Marlin only adds and copies
-  digits. Version 0.3 changed it: files of 0.3 need a Marlin with the decoder for them, and that Marlin refuses files
-  of 0.2.
+  without its numbers) and the differences of its numbers, in as few bits as they need. Marlin works out E from the
+  length of the move, so only what is left of it is sent. Version 0.4 changed the format: its files need a Marlin with
+  the decoder for them, and that Marlin refuses files of 0.3 and older.
 - Heatshrink ([heatshrink.h](src/gcode_compress/heatshrink.h)): LZSS with the given window and lookahead.
 
 ## In Python
 
 ```python
 import gcode_compress
-data = gcode_compress.compress(open('a.gcode', 'rb').read())   # default: G-code delta + heatshrink 13
+data = gcode_compress.compress(open('a.gcode', 'rb').read())   # default: G-code delta
 ```
 
 ## Making a release
