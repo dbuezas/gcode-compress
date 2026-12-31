@@ -13,7 +13,7 @@ an encoder must stop the upload, not spoil a print.
 """
 from . import _native as _codec
 
-__version__ = '0.2.0'
+__version__ = '0.3.0'
 
 MAGIC = b'\x00GC'
 HEADER_SIZE = 7

@@ -1,10 +1,10 @@
 # /// script
-# dependencies = ["gcode-compress>=0.1"]
+# dependencies = ["gcode-compress>=0.3"]
 # [tool.orcaslicer.plugin]
 # name = "gcode-compress"
 # description = "Compress G-code uploads for Marlin's binary file transfer (G-code delta + heatshrink 13): Benchy 3.7 MB -> 0.7 MB"
 # author = "David Buezas"
-# version = "0.2.0"
+# version = "0.3.0"
 # ///
 # OrcaSlicer plugin: compresses the G-code when it is uploaded to the printer. An export to disk stays plain G-code.
 # To turn it on: Process settings > Others > Slicing Pipeline Plugin = gcode-compress.

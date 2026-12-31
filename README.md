@@ -6,10 +6,10 @@ G-code, byte for byte.
 
 | 3DBenchy                               | size    |
 |----------------------------------------|---------|
-| uncompressed G-code                    | 3663 KB |
-| heatshrink 13                          | 1331 KB |
-| G-code delta                           | 984 KB  |
-| G-code delta + heatshrink 13 (default) | 705 KB  |
+| uncompressed G-code                    | 3627 KB |
+| heatshrink 13                          | 1448 KB |
+| G-code delta                           | 864 KB  |
+| G-code delta + heatshrink 13 (default) | 702 KB  |
 
 On a MacBook Air M5 it takes about 0.05 s for Benchy. Before it writes anything, it decodes the data the way Marlin does and
 compares it with the original. If they differ, it fails, and the slicer sends nothing.
@@ -63,7 +63,7 @@ dialog. They are the same as the [command's](#options), and `null` means the def
 { "compressor": "heatshrink", "window": null, "lookahead": null, "delta": true }
 ```
 
-With a fast connection, such as SPI and good WiFi, `"compressor": "none"` (G-code delta alone) is about as fast.
+With a fast connection, such as SPI and good WiFi, `"compressor": "none"` (G-code delta alone) is nearly as fast.
 
 ### Other slicers
 
@@ -88,7 +88,9 @@ the window and lookahead bits (0 if none), 1 for G-code delta data (else 0). The
 header, puts the format in the OPEN packet, and sends the data as it is.
 
 - G-code delta ([gcode_delta.h](src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
-  without its numbers) and the differences of its numbers.
+  without its numbers) and the differences of its numbers, in pairs of decimal digits: Marlin only adds and copies
+  digits. Version 0.3 changed it: files of 0.3 need a Marlin with the decoder for them, and that Marlin refuses files
+  of 0.2.
 - Heatshrink ([heatshrink.h](src/gcode_compress/heatshrink.h)): LZSS with the given window and lookahead.
 
 ## In Python
