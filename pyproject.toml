@@ -11,7 +11,7 @@ license = "LGPL-2.1-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "David Buezas" }]
-keywords = ["gcode", "marlin", "3d-printing", "compression", "esp3d"]
+keywords = ["gcode", "marlin", "3d-printing", "compression", "marlink"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: C",

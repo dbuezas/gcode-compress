@@ -2,7 +2,7 @@
 
 The output is a 7-byte header and the data. The header: 0, 'G', 'C', the compressor ('H' heatshrink,
 'N' none), window and lookahead bits (0 if none), 1 for G-code delta data (else 0). The host that uploads it
-(e.g. ESP3D's /upload_serial) reads the header, puts the format in the OPEN packet and sends the data as it
+(e.g. Marlink) reads the header, puts the format in the OPEN packet and sends the data as it
 is. Marlin decodes it while it writes the file, and the file on the SD card is the original G-code byte for byte.
 
 G-code delta (gcode_delta.h): each line becomes a template (the line without its numbers) and the

@@ -20,7 +20,7 @@ upload and says which option to change.
 
 Hosts that send it:
 
-- ESP3D (WiFi): its `/upload_serial` upload.
+- [Marlink](https://github.com/dbuezas/marlink) (WiFi, on an ESP32 or ESP8266): upload from the slicer as usual.
 - USB or serial: Marlin's `buildroot/share/scripts/MarlinBinaryProtocol.py`
   (`python MarlinBinaryProtocol.py /dev/ttyUSB0 file.gcode --baud=250000`).
 - Not OctoPrint itself: it sends files to the SD card as text (`M28`), so a compressed file would arrive as
