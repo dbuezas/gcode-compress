@@ -26,12 +26,12 @@ static PyObject *to_bytes(uint8_t *buf, size_t n) {
 static PyObject *delta_encode(PyObject *self, PyObject *args) {
   const uint8_t *in; Py_ssize_t n;
   if (!PyArg_ParseTuple(args, "y#", &in, &n)) return NULL;
-  uint8_t *out = malloc(2 * (size_t)n + 1);
-  if (!out) return PyErr_NoMemory();
+  uint8_t *out;
   size_t k;
   Py_BEGIN_ALLOW_THREADS
-  k = gcode_delta_encode(in, (size_t)n, out);
+  out = gcode_delta_encode(in, (size_t)n, &k);
   Py_END_ALLOW_THREADS
+  if (!out) return PyErr_NoMemory();
   return to_bytes(out, k);
 }
 
