@@ -23,6 +23,7 @@ enum { OTHER_SIGN = 0x7F, MORE = 0x80 };                                     // 
 #define PLACES 256         // Marlin's memory for templates, in units of 4 bytes
 #define RECENT 8           // a trimmed format keeps the most decimals of this many lines of its template
 #define BIGGEST 4949494949u  // any difference up to this fits in 5 pairs
+#define LAST_MOST 76       // the last pair of a value may be up to this: 7 bits hold it, below OTHER_SIGN
 #define NEVER INT32_MAX
 
 // ---- a line: its template and its numbers
@@ -226,7 +227,7 @@ static uint8_t *put_value(uint8_t *o, int64_t v) {
   for (;;) {
     int64_t pair = v % 100;
     if (pair < -50) pair += 100;
-    if (pair > 49) pair -= 100;
+    if (pair > 49 && v > LAST_MOST) pair -= 100;
     v = (v - pair) / 100;
     *o++ = (uint8_t)(pair + 50) | (v ? MORE : 0);
     if (!v) return o;
@@ -407,7 +408,7 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
           if (c == OTHER_SIGN) { u->format[k] ^= NEGATIVE; u->last[k] = 0; NEXT(c); }
           int64_t v = 0, unit = 1;
           for (int pairs = 1;; pairs++) {
-            if ((c & 0x7F) > 99 || pairs > DIGITS / 2) return BAD;
+            if ((c & 0x7F) > (c & MORE ? 99 : LAST_MOST + 50) || pairs > DIGITS / 2) return BAD;
             v += ((c & 0x7F) - 50) * unit;
             unit *= 100;
             if (!(c & MORE)) break;

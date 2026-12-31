@@ -21,8 +21,9 @@
                          number k (from 0) of a template gets another format, and starts at 0 again
     0xA0, n, n bytes     text as it is
   Value: the difference to the same number in the last line of this template, counted in units of its last decimal,
-  without the sign of the number. In pairs of decimal digits, the last two first: each byte is the pair, -50 to 49,
-  plus 50; bit 7 is set when another pair follows. 0x7F before that: the number changes its sign, and starts at 0.
+  without the sign of the number. In pairs of decimal digits, the last two first: each byte is the pair, -50 to 49
+  (the last byte of a value: -50 to 76), plus 50; bit 7 is set when another pair follows. 0x7F before that: the
+  number changes its sign, and starts at 0.
   Format: bits 0-3 decimals (0-9); bit 4 "trim": no zeros at the end of the decimals, and no '.' without
   decimals (170.340 -> "170.34", 2.000 -> "2"); bit 5 "no leading zero": ".5" for 0.5; bit 6: negative.
   The digits right after the letter that starts a line are part of the template ("G1", "M104").

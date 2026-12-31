@@ -56,10 +56,16 @@ def test_delta_records():
   assert _native.delta_decode(data, len(text)) == text
 
 
-@pytest.mark.parametrize('n', [0, 1, 49, 50, 51, 4949, 4950, 4951, 494949, 4949494949, 4949494950, 9999999999, 99999999999])
+@pytest.mark.parametrize('n', [0, 1, 49, 50, 51, 76, 77, 78, 176, 4949, 4950, 4951, 7649, 7650, 494949, 4949494949, 4949494950, 9999999999, 99999999999])
 def test_big_differences(n):
   text = b''.join(b'M0 P%d\nM0 P-%d\n' % (k, k) for k in (0, n, 0, n, n - 1, 1, n, 50, n))
   assert _native.delta_decode(_native.delta_encode(text), len(text)) == text
+
+
+@pytest.mark.parametrize('step, size', [(1, 1), (49, 1), (50, 1), (76, 1), (77, 2), (-50, 1), (-51, 2), (7649, 2), (7650, 3)])
+def test_value_sizes(step, size):
+  packed = [len(_native.delta_encode(b''.join(b'G1 X%d\n' % (100000 + d) for d in v))) for v in ((0, 0), (0, step))]
+  assert packed[1] - packed[0] == size - 1
 
 
 @pytest.mark.parametrize('seed', range(40))
