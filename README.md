@@ -63,8 +63,6 @@ dialog. They are the same as the [command's](#options), and `null` means the def
 { "compressor": null, "window": null, "lookahead": null, "delta": true }
 ```
 
-Until version 0.3 the default was `"compressor": "heatshrink"`. A configuration saved then keeps it.
-
 ### Other slicers
 
 Run it on the G-code before the upload: `gcode-compress file.gcode` compresses in place,
@@ -92,8 +90,7 @@ header, puts the format in the OPEN packet, and sends the data as it is.
 
 - G-code delta ([gcode_delta.h](src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
   without its numbers) and the differences of its numbers, in as few bits as they need. Marlin works out E from the
-  length of the move, so only what is left of it is sent. Version 0.4 changed the format: its files need a Marlin with
-  the decoder for them, and that Marlin refuses files of 0.3 and older.
+  length of the move, so only what is left of it is sent.
 - Heatshrink ([heatshrink.h](src/gcode_compress/heatshrink.h)): LZSS with the given window and lookahead.
 
 ## In Python
