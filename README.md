@@ -58,8 +58,16 @@ OrcaSlicer 2.5 and later can run Python plugins, and install their packages by t
 1. Plugins > Install local plugin: [`orca/gcode-compress.py`](orca/gcode-compress.py). Then turn it on.
 2. Process settings > Others > Slicing Pipeline Plugin: `gcode-compress`.
 
-It compresses uploads with the default options. For other options, use the command as a post-processing
-script instead.
+It compresses uploads with the default options. To change them, edit the plugin's configuration in the Plugins
+dialog. They are the same as the [command's](#options), and `null` means the default:
+
+```json
+{ "compressor": "deflate", "window": null, "lookahead": null, "delta": true }
+```
+
+**If the WiFi module sends to Marlin by SPI, use `"compressor": "none"`:** G-code delta alone. The file is bigger, but
+unpacking deflate takes Marlin longer than receiving the difference. On an STM32H723, 12 MB of G-code upload in 0.8 s
+instead of 1.0 s, and compressing is faster too. Over serial the default is faster.
 
 ### Other slicers
 
