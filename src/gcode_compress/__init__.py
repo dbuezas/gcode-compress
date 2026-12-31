@@ -6,14 +6,15 @@ The output is a 7-byte header and the data. The header: 0, 'G', 'C', the compres
 is. Marlin decodes it while it writes the file, and the file on the SD card is the original G-code byte for byte.
 
 G-code delta (gcode_delta.h): each line becomes a template (the line without its numbers) and the
-differences of its numbers. Heatshrink: LZSS with the given window and lookahead.
+differences of its numbers. Heatshrink: LZSS with the given window and lookahead. The default is G-code delta alone:
+heatshrink after it makes big files 7 to 10% smaller, for 8 KB of RAM and a third more work in Marlin.
 
 Before it returns, compress() decodes the data the way Marlin does and compares it with the original: a bug in
 an encoder must stop the upload, not spoil a print.
 """
 from . import _native as _codec
 
-__version__ = '0.3.1'
+__version__ = '0.4.0'
 
 MAGIC = b'\x00GC'
 HEADER_SIZE = 7
@@ -28,8 +29,9 @@ def is_compressed(data):
   return data[:3] == MAGIC
 
 
-def options(compressor='heatshrink', window=None, lookahead=None):
+def options(compressor=None, window=None, lookahead=None, delta=True):
   """(compressor letter, window, lookahead) with the defaults filled in; ValueError if Marlin cannot take them"""
+  if compressor is None: compressor = 'none' if delta and window is None and lookahead is None else 'heatshrink'
   c = COMPRESSORS.get(compressor)
   if c is None: raise ValueError(f'compressor: one of {", ".join(COMPRESSORS)}')
   if c == 'H':
@@ -44,9 +46,9 @@ def options(compressor='heatshrink', window=None, lookahead=None):
   return c, window, lookahead
 
 
-def compress(text, compressor='heatshrink', window=None, lookahead=None, delta=True):
+def compress(text, compressor=None, window=None, lookahead=None, delta=True):
   """G-code -> header + data. ValueError for bad options, CheckFailed if it does not decode to text."""
-  c, window, lookahead = options(compressor, window, lookahead)
+  c, window, lookahead = options(compressor, window, lookahead, delta)
   step1 = _codec.delta_encode(text) if delta else text
   if c == 'H': packed = _codec.heatshrink_encode(step1, window, lookahead)
   else: packed = step1
