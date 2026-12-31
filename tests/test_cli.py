@@ -8,7 +8,7 @@ def test_in_place_upload(tmp_path, monkeypatch):
   monkeypatch.setenv('SLIC3R_PP_HOST', 'OctoPrint')
   assert main([str(f)]) == 0
   out = f.read_bytes()
-  assert out[:7] == b'\x00GCD\x0f\x00\x01'
+  assert out[:7] == b'\x00GCH\x0d\x05\x01'
   assert main([str(f)]) == 0            # already compressed: left as it is
   assert f.read_bytes() == out
 

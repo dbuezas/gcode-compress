@@ -30,7 +30,7 @@ def sample_gcode(lines=4000, seed=1):
 
 
 TEXT = sample_gcode()
-CASES = [('deflate', None, None, True), ('deflate', 9, None, False), ('heatshrink', None, None, True),
+CASES = [('heatshrink', None, None, True),
          ('heatshrink', 8, None, False), ('heatshrink', 15, 9, True), ('none', None, None, True)]
 
 
@@ -52,9 +52,9 @@ def test_check_fails_on_a_bad_encoder(monkeypatch):
     delta_encode = staticmethod(lambda t: _native.delta_encode(t)[:-1])
     delta_decode = staticmethod(_native.delta_decode)
   monkeypatch.setattr(gcode_compress, '_codec', Broken)
-  with pytest.raises(CheckFailed): compress(TEXT)
+  with pytest.raises(CheckFailed): compress(TEXT, 'none')
 
 
 def test_bad_options():
-  for bad in [('deflate', 8), ('deflate', 15, 4), ('heatshrink', 16), ('heatshrink', 8, 8), ('none', 9), ('zstd',)]:
+  for bad in [('deflate',), ('heatshrink', 16), ('heatshrink', 8, 8), ('none', 9), ('zstd',)]:
     with pytest.raises(ValueError): compress(TEXT, *bad)
