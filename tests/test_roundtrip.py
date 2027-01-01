@@ -124,6 +124,10 @@ def test_odd_numbers():
   delta(b''.join(b'G1 X%s Y%s E%s F%s\n' % tuple(r.choice(odd) for _ in range(4)) for _ in range(3000)))
 
 
+def test_very_many_digits():
+  delta(b'G1 X99999999999.99999999999 Y1\n;WIDTH:9999999999\n' * 50)
+
+
 def test_damaged_data():
   """any answer is good, but no crash"""
   r, data = random.Random(4), _native.delta_encode(TEXT, False)
