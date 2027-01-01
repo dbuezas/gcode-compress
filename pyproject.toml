@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gcode-compress"
-version = "0.6.0"
+dynamic = ["version"]
 description = "Compress G-code for Marlin's binary file transfer: faster uploads over WiFi or serial"
 readme = "README.md"
 license = "LGPL-2.1-or-later"
@@ -24,11 +24,14 @@ gcode-compress = "gcode_compress.cli:main"
 [project.urls]
 Source = "https://github.com/dbuezas/gcode-compress"
 
+[tool.setuptools]
+include-package-data = false   # no C sources in the wheels
+
+[tool.setuptools.dynamic]
+version = { attr = "gcode_compress.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-gcode_compress = ["*.c", "*.h"]
 
 [tool.cibuildwheel]
 build = "cp39-*"           # one abi3 wheel per platform serves every Python from 3.9

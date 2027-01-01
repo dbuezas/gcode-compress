@@ -101,7 +101,7 @@ data = gcode_compress.compress(open('a.gcode', 'rb').read())   # default: G-code
 
 ## Making a release
 
-1. Set the version in `pyproject.toml`, `src/gcode_compress/__init__.py` and `orca/gcode-compress.py`.
+1. Set the version in `src/gcode_compress/__init__.py` and `orca/gcode-compress.py`.
 2. Push a tag `vX.Y.Z`. The `wheels` workflow builds and tests the wheels on every platform and publishes them
    to PyPI (trusted publishing: set up once on pypi.org for this repo, environment `pypi`).
 
