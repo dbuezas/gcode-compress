@@ -66,9 +66,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Encode in[0..n). best: about 2% less, in twice the time. low_ram: for a
-// Marlin that keeps only 4 moves; any Marlin can decode it, but it is bigger. Returns the data, for the caller to free(), and its size; NULL without memory.
-uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int best, int low_ram, size_t *size);
+// Encode in[0..n). low_ram: for a Marlin that keeps only 4 moves; any Marlin can decode it, but it is bigger.
+// Returns the data, for the caller to free(), and its size; NULL without memory.
+uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int low_ram, size_t *size);
 
 // Decode in[0..n) into out[0..cap), with the same result as Marlin. Returns the bytes written, or (size_t)-1 for bad
 // data or a full output. For checking the encoder's output.

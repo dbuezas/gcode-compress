@@ -8,7 +8,6 @@ G-code, byte for byte.
 |--------------------------------|---------|------|
 | uncompressed G-code            | 3627 KB |      |
 | **G-code delta (default)**     | 335 KB  | 11x  |
-| G-code delta, `--best`         | 327 KB  | 11x  |
 | G-code delta, `--low-ram`      | 408 KB  | 9x   |
 | `--compressor=heatshrink`      | 1723 KB | 2.1x |
 
@@ -43,7 +42,7 @@ Post-processing scripts (PrusaSlicer: Print Settings > Output options; Orca and 
 (`which gcode-compress`; on Windows, `where gcode-compress` gives a `.exe`). Options go after it:
 
 ```
-/Users/me/.local/bin/gcode-compress --best
+/Users/me/.local/bin/gcode-compress --low-ram
 ```
 
 These slicers say whether the file is uploaded or exported (`SLIC3R_PP_HOST`). Only an upload is compressed:
@@ -60,7 +59,7 @@ It compresses uploads with the default options. To change them, edit the plugin'
 dialog. They are the same as the [command's](#options):
 
 ```json
-{ "compressor": "delta", "best": false, "low_ram": false }
+{ "compressor": "delta", "low_ram": false }
 ```
 
 ### Other slicers
@@ -74,7 +73,6 @@ it cannot run there.
 ```
 --compressor=delta|heatshrink   delta: G-code delta, the default
                                 heatshrink (window 8, lookahead 4): for a Marlin without G-code delta
---best                          G-code delta about 2% smaller, but it takes twice as long to make. For slow connections
 --low-ram                       for a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM (1.5 KB of RAM, not 9.6).
                                 Every Marlin with G-code delta can take these files, but they are bigger
 ```

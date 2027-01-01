@@ -30,7 +30,7 @@ def sample_gcode(lines=4000, seed=1):
 
 
 TEXT = sample_gcode()
-CASES = [(), ('heatshrink',), ('delta', True), ('delta', False, True), ('delta', True, True)]
+CASES = [(), ('heatshrink',), ('delta', True)]
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -40,16 +40,10 @@ def test_compress_checks(case):
   assert len(out) < len(TEXT)
 
 
-def delta(text, best=False, low_ram=False):
-  data = _native.delta_encode(text, best, low_ram)
+def delta(text, low_ram=False):
+  data = _native.delta_encode(text, low_ram)
   assert _native.delta_decode(data, len(text)) == text
   return data
-
-
-@pytest.mark.parametrize('best', [False, True])
-def test_ways(best):
-  data = delta(TEXT, best)
-  assert data[0] == 0xE7
 
 
 def test_sample():
@@ -132,7 +126,7 @@ def test_odd_numbers():
 
 def test_damaged_data():
   """any answer is good, but no crash"""
-  r, data = random.Random(4), _native.delta_encode(TEXT, False, False)
+  r, data = random.Random(4), _native.delta_encode(TEXT, False)
   for _ in range(300):
     bad = bytearray(data)
     for _ in range(3): bad[r.randrange(1, len(bad))] = r.randrange(256)
@@ -147,8 +141,10 @@ def test_random_lines(seed):
   delta(text, seed % 5 == 0)
 
 
-def test_defaults():
-  assert compress(TEXT)[3:7] == b'N\0\0\1' and compress(TEXT, 'heatshrink')[3:7] == b'H\x08\x04\0'
+def test_format():
+  assert compress(TEXT) == b'\0GCN\0\0\1' + _native.delta_encode(TEXT, False)
+  assert compress(TEXT, low_ram=True) == b'\0GCN\0\0\1' + _native.delta_encode(TEXT, True)
+  assert compress(TEXT, 'heatshrink') == b'\0GCH\x08\x04\0' + _native.heatshrink_encode(TEXT, 8, 4)
 
 
 def test_check_fails_on_a_bad_encoder(monkeypatch):

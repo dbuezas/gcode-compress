@@ -29,13 +29,13 @@ def is_compressed(data):
   return data[:3] == MAGIC
 
 
-def compress(text, compressor='delta', best=False, low_ram=False):
-  """G-code -> header + data. best, low_ram: only for delta. ValueError for an unknown compressor, CheckFailed if it does not
-  decode to text."""
+def compress(text, compressor='delta', low_ram=False):
+  """G-code -> header + data. low_ram: only for delta. ValueError for an unknown compressor, CheckFailed if it does not decode
+  to text."""
   if compressor not in COMPRESSORS: raise ValueError(f'compressor: one of {", ".join(COMPRESSORS)}')
   # then decode it the way Marlin does
   if compressor == 'delta':
-    data = _codec.delta_encode(text, bool(best), bool(low_ram))
+    data = _codec.delta_encode(text, bool(low_ram))
     back = _codec.delta_decode(data, len(text))
   else:
     data = _codec.heatshrink_encode(text, WINDOW, LOOKAHEAD)

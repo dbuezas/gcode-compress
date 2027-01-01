@@ -1,3 +1,4 @@
+from gcode_compress import compress
 from gcode_compress.cli import main
 from test_roundtrip import TEXT
 
@@ -31,11 +32,9 @@ def test_no_host_compresses(tmp_path, monkeypatch):
   assert f.read_bytes() == TEXT
 
 
-def test_best(tmp_path, monkeypatch):
+def test_low_ram(tmp_path, monkeypatch):
   monkeypatch.delenv('SLIC3R_PP_HOST', raising=False)
   f, g = tmp_path / 'a.gcode', tmp_path / 'b.gcode'
   f.write_bytes(TEXT)
-  assert main(['--best', str(f), str(g)]) == 0
-  best = len(g.read_bytes())
-  assert main([str(f), str(g)]) == 0
-  assert g.read_bytes()[7] == 0xE7 and best < 1.01 * len(g.read_bytes())
+  assert main(['--low-ram', str(f), str(g)]) == 0
+  assert g.read_bytes() == compress(TEXT, low_ram=True) != compress(TEXT)

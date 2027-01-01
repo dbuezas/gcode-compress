@@ -25,7 +25,6 @@ def main(argv=None):
                               epilog='G-code delta needs a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA.')
   p.add_argument('--compressor', choices=COMPRESSORS, default='delta',
                  help='delta: G-code delta (the default); heatshrink: for a Marlin without G-code delta')
-  p.add_argument('--best', action='store_true', help='G-code delta about 2%% smaller, but twice as long to make')
   p.add_argument('--low-ram', action='store_true',
                  help='for a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM; any Marlin with G-code delta takes it, but it is bigger')
   p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -44,7 +43,7 @@ def main(argv=None):
     p.error(f'{src} is already compressed')
   t0 = time.monotonic()
   try:
-    out = compress(text, a.compressor, a.best, a.low_ram)
+    out = compress(text, a.compressor, a.low_ram)
   except CheckFailed as e:
     keep = Path.home() / '.gcode-compress'
     keep.mkdir(exist_ok=True)

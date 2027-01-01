@@ -7,6 +7,7 @@ import types
 
 import pytest
 
+from gcode_compress import compress
 from test_roundtrip import TEXT
 
 PLUGIN = pathlib.Path(__file__).parent.parent / 'orca' / 'gcode-compress.py'
@@ -46,16 +47,13 @@ def test_defaults(run):
     assert status == 'success' and out[:7] == b'\x00GCN\x00\x00\x01'
 
 
-@pytest.mark.parametrize('config, header', [
-  ({'best': True}, b'\x00GCN\x00\x00\x01'),
-  ({'compressor': 'heatshrink'}, b'\x00GCH\x08\x04\x00'),
-])
-def test_options(run, config, header):
+@pytest.mark.parametrize('config', [{'low_ram': True}, {'compressor': 'heatshrink'}])
+def test_options(run, config):
   status, _, out = run(config)
-  assert status == 'success' and out[:7] == header
+  assert status == 'success' and out == compress(TEXT, **config) != compress(TEXT)
 
 
-@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'bets': True}, '[1]'])
+@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'low_rm': True}, '[1]'])
 def test_bad_options_send_nothing(run, config):
   status, message, out = run(config)
   assert status == 'fatal' and 'not sent' in message and out == TEXT

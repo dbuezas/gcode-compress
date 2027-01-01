@@ -17,7 +17,7 @@ import gcode_compress
 
 
 # the arguments of gcode_compress.compress().
-DEFAULTS = {'compressor': 'delta', 'best': False, 'low_ram': False}
+DEFAULTS = {'compressor': 'delta', 'low_ram': False}
 
 
 class GcodeCompress(orca.slicing.SlicingPipelineCapabilityBase):
