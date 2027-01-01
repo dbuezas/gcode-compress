@@ -1,6 +1,6 @@
 /*
-  heatshrink - LZSS with any window (4-15 bits) and lookahead (3 to window - 1 bits), as Marlin's FastHSD
-  decodes it. Bits MSB first. Literal: tag 1 + 8 bits. Copy: tag 0 + window bits (offset - 1) + lookahead
+  heatshrink - LZSS with any window (4-15 bits) and lookahead (3 to window - 1 bits), as Marlin
+  decodes it (window 8, lookahead 4). Bits MSB first. Literal: tag 1 + 8 bits. Copy: tag 0 + window bits (offset - 1) + lookahead
   bits (length - 1). The last byte is padded with fewer bits than a token.
 
   This code is free software; you can redistribute it and/or

@@ -1,10 +1,10 @@
 # /// script
-# dependencies = ["gcode-compress>=0.4"]
+# dependencies = ["gcode-compress>=0.5"]
 # [tool.orcaslicer.plugin]
 # name = "gcode-compress"
-# description = "Compress G-code uploads for Marlin's binary file transfer (G-code delta): Benchy 3.6 MB -> 0.5 MB"
+# description = "Compress G-code uploads for Marlin's binary file transfer (G-code delta): Benchy 3.6 MB -> 0.35 MB"
 # author = "David Buezas"
-# version = "0.4.0"
+# version = "0.5.0"
 # ///
 # OrcaSlicer plugin: compresses the G-code when it is uploaded to the printer. An export to disk stays plain G-code.
 # To turn it on: Process settings > Others > Slicing Pipeline Plugin = gcode-compress.
@@ -16,8 +16,8 @@ import orca
 import gcode_compress
 
 
-# the arguments of gcode_compress.compress(). null: the default
-DEFAULTS = {'compressor': None, 'window': None, 'lookahead': None, 'delta': True}
+# the arguments of gcode_compress.compress().
+DEFAULTS = {'compressor': 'delta', 'best': False}
 
 
 class GcodeCompress(orca.slicing.SlicingPipelineCapabilityBase):
@@ -36,8 +36,6 @@ class GcodeCompress(orca.slicing.SlicingPipelineCapabilityBase):
       return orca.ExecutionResult(orca.PluginResult.Skipped, 'already compressed', '')
     try:
       options = {**DEFAULTS, **json.loads(self.get_config())}
-      if options['compressor'] == 'none' and not options['delta']:
-        return orca.ExecutionResult(orca.PluginResult.Skipped, 'compressor none without delta: nothing to do', '')
       out = gcode_compress.compress(text, **options)
     except (gcode_compress.CheckFailed, TypeError, ValueError) as e:  # the last two: bad options
       return orca.ExecutionResult(orca.PluginResult.FatalError, f'gcode-compress: {e}: not sent', '')

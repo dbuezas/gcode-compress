@@ -16,19 +16,16 @@ import sys
 import time
 from pathlib import Path
 
-from . import CheckFailed, compress, is_compressed, __version__
+from . import COMPRESSORS, CheckFailed, compress, is_compressed, __version__
 
 
 def main(argv=None):
   p = argparse.ArgumentParser(prog='gcode-compress', description=__doc__.split('\n\n')[0],
                               formatter_class=argparse.RawDescriptionHelpFormatter,
-                              epilog='A Marlin that cannot take the defaults refuses the upload and says which '
-                                     'option to change.')
-  p.add_argument('--compressor', choices=['heatshrink', 'none'],
-                 help='after G-code delta (default none; heatshrink with --no-delta, --window or --lookahead)')
-  p.add_argument('--window', type=int, help='heatshrink window bits, 4-15 (default 13)')
-  p.add_argument('--lookahead', type=int, help='heatshrink lookahead bits, 3 to window - 1 (default 5, 4 for window 8 or less)')
-  p.add_argument('--delta', action=argparse.BooleanOptionalAction, default=True, help='G-code delta data first (default on)')
+                              epilog='G-code delta needs a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA.')
+  p.add_argument('--compressor', choices=COMPRESSORS, default='delta',
+                 help='delta: G-code delta (the default); heatshrink: for a Marlin without G-code delta')
+  p.add_argument('--best', action='store_true', help='G-code delta 2 to 5%% smaller, but 3 times slower to make')
   p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
   p.add_argument('input')
   p.add_argument('output', nargs='?')
@@ -37,9 +34,6 @@ def main(argv=None):
   in_place = a.output is None
   host = os.environ.get('SLIC3R_PP_HOST')
   if in_place and host in ('', 'File'): return 0  # an export to disk, or an unknown host: stays plain G-code
-  if a.compressor == 'none' and not a.delta:
-    if in_place: return 0
-    p.error('--compressor=none --no-delta: nothing to do')
 
   src = Path(a.input)
   text = src.read_bytes()
@@ -48,9 +42,7 @@ def main(argv=None):
     p.error(f'{src} is already compressed')
   t0 = time.monotonic()
   try:
-    out = compress(text, a.compressor, a.window, a.lookahead, a.delta)
-  except ValueError as e:
-    p.error(str(e))
+    out = compress(text, a.compressor, a.best)
   except CheckFailed as e:
     keep = Path.home() / '.gcode-compress'
     keep.mkdir(exist_ok=True)

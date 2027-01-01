@@ -26,6 +26,16 @@ def test_no_host_compresses(tmp_path, monkeypatch):
   monkeypatch.delenv('SLIC3R_PP_HOST', raising=False)
   f, g = tmp_path / 'a.gcode', tmp_path / 'b.gcode'
   f.write_bytes(TEXT)
-  assert main(['--compressor=heatshrink', '--window=8', '--no-delta', str(f), str(g)]) == 0
+  assert main(['--compressor=heatshrink', str(f), str(g)]) == 0
   assert g.read_bytes()[:7] == b'\x00GCH\x08\x04\x00'
   assert f.read_bytes() == TEXT
+
+
+def test_best(tmp_path, monkeypatch):
+  monkeypatch.delenv('SLIC3R_PP_HOST', raising=False)
+  f, g = tmp_path / 'a.gcode', tmp_path / 'b.gcode'
+  f.write_bytes(TEXT)
+  assert main(['--best', str(f), str(g)]) == 0
+  best = len(g.read_bytes())
+  assert main([str(f), str(g)]) == 0
+  assert g.read_bytes()[7] == 0xE6 and best <= len(g.read_bytes())
