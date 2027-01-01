@@ -30,9 +30,9 @@ def is_compressed(data):
 
 
 def compress(text, compressor='delta', low_ram=False):
-  """G-code -> header + data. low_ram: only for delta. ValueError for an unknown compressor, CheckFailed if it does not decode
-  to text."""
+  """G-code -> header + data. ValueError for bad options, CheckFailed if it does not decode to text."""
   if compressor not in COMPRESSORS: raise ValueError(f'compressor: one of {", ".join(COMPRESSORS)}')
+  if low_ram and compressor != 'delta': raise ValueError('low RAM is only for delta')
   # then decode it the way Marlin does
   if compressor == 'delta':
     data = _codec.delta_encode(text, bool(low_ram))

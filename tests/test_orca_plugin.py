@@ -53,7 +53,7 @@ def test_options(run, config):
   assert status == 'success' and out == compress(TEXT, **config) != compress(TEXT)
 
 
-@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'low_rm': True}, '[1]'])
+@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'low_rm': True}, {'compressor': 'heatshrink', 'low_ram': True}, '[1]'])
 def test_bad_options_send_nothing(run, config):
   status, message, out = run(config)
   assert status == 'fatal' and 'not sent' in message and out == TEXT

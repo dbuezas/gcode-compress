@@ -44,6 +44,7 @@ def main(argv=None):
   t0 = time.monotonic()
   try:
     out = compress(text, a.compressor, a.low_ram)
+  except ValueError as e: p.error(str(e))
   except CheckFailed as e:
     keep = Path.home() / '.gcode-compress'
     keep.mkdir(exist_ok=True)

@@ -74,7 +74,8 @@ it cannot run there.
 --compressor=delta|heatshrink   delta: G-code delta, the default
                                 heatshrink (window 8, lookahead 4): for a Marlin without G-code delta
 --low-ram                       for a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM (1.5 KB of RAM, not 9.6).
-                                Every Marlin with G-code delta can take these files, but they are bigger
+                                Every Marlin with G-code delta can take these files, but they are bigger.
+                                Not with --compressor=heatshrink, which always needs little RAM
 ```
 
 ## The format

@@ -1,3 +1,5 @@
+import pytest
+
 from gcode_compress import compress
 from gcode_compress.cli import main
 from test_roundtrip import TEXT
@@ -38,3 +40,11 @@ def test_low_ram(tmp_path, monkeypatch):
   f.write_bytes(TEXT)
   assert main(['--low-ram', str(f), str(g)]) == 0
   assert g.read_bytes() == compress(TEXT, low_ram=True) != compress(TEXT)
+
+
+def test_low_ram_is_only_for_delta(tmp_path, monkeypatch):
+  monkeypatch.delenv('SLIC3R_PP_HOST', raising=False)
+  f = tmp_path / 'a.gcode'
+  f.write_bytes(TEXT)
+  with pytest.raises(SystemExit): main(['--low-ram', '--compressor=heatshrink', str(f)])
+  assert f.read_bytes() == TEXT
