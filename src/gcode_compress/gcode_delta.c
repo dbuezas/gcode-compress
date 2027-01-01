@@ -607,13 +607,14 @@ static int by_count(const void *a, const void *b) {
 #define FREE_FIELD 0x7F                                       // in Candidate.w: a constant
 
 #define TOP 1000           // how many different lines of a template count
-#define EACH 200
+#define EACH 200           // layouts to try: of so many different lines, for each predictor
+#define OFTEN 60           // and with constants, of so many
 #define AGAIN 3
 #define SIZE_POOL 8192
-typedef struct { Candidate *c; size_t n; uint32_t *hash; } Pool;
+typedef struct { Candidate *c; size_t n; uint32_t *hash, mask; } Pool;      // mask: the size of the hash table - 1
 static void add_candidate(Pool *p, Candidate c, int numbers) {  // once
-  uint32_t h = (uint32_t)(((c.w ^ c.k * 0x9E3779B97F4A7C15ull ^ c.mask * 77 ^ c.pred) * 0xC2B2AE3D27D4EB4Full) >> 40) & (4 * SIZE_POOL - 1);
-  for (; p->hash[h]; h = (h + 1) & (4 * SIZE_POOL - 1)) { const Candidate *o = &p->c[p->hash[h] - 1]; if (o->w == c.w && o->k == c.k && o->mask == c.mask && o->pred == c.pred) return; }
+  uint32_t h = (uint32_t)(((c.w ^ c.k * 0x9E3779B97F4A7C15ull ^ c.mask * 77 ^ c.pred) * 0xC2B2AE3D27D4EB4Full) >> 40) & p->mask;
+  for (; p->hash[h]; h = (h + 1) & p->mask) { const Candidate *o = &p->c[p->hash[h] - 1]; if (o->w == c.w && o->k == c.k && o->mask == c.mask && o->pred == c.pred) return; }
   int s = SELECT; for (int j = 0; j < numbers; j++) { const int w = c.w >> 8 * j & 0xFF; s += w == FREE_FIELD ? 0 : w; }
   c.bits = (uint8_t)s;
   p->c[p->n++] = c; p->hash[h] = (uint32_t)p->n;
@@ -659,8 +660,14 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
     for (size_t i = some + step / 2; i < m; i += step) { u[to] = u[i]; u[to++].count *= step; }
     m = to;
   }
-  Pool p = { get(heap, SIZE_POOL * sizeof(Candidate)), 0, get(heap, 4 * SIZE_POOL * sizeof(uint32_t)) };
   const int np = predictors((uint8_t)move);
+  int kinds = 1; for (int j = 0; j < numbers; j++) kinds *= 3;  // ways to make numbers constant: none, a difference, a value
+  // a file may have very many templates with a few lines: no more room than this one needs
+  size_t room = np * (m < EACH ? m : EACH), size = 64;
+  if (move == NO_MOVE) room += (m < OFTEN ? m : OFTEN) * kinds;
+  if (room > SIZE_POOL) room = SIZE_POOL;
+  while (size < 2 * room) size *= 2;
+  Pool p = { get(heap, room * sizeof(Candidate)), 0, get(heap, size * sizeof(uint32_t)), (uint32_t)size - 1 };
   uint64_t *eff = get(heap, m * (np + 1) * sizeof(*eff)), *ks = eff + np * m;   // the widths with every predictor; the constants
   uint32_t *count = get(heap, m * sizeof(*count));
   uint8_t *cost = get(heap, 2 * m), *others = cost + m;
@@ -670,8 +677,7 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
     for (size_t i = 0; i < m; i++) eff[pred * m + i] = with(&u[i], pred, move);
     for (size_t i = 0, from = p.n; i < m && p.n < from + EACH; i++) add_line(&p, (Candidate){ .w = eff[pred * m + i], .pred = (uint8_t)pred }, numbers);
   }
-  if (move == NO_MOVE) for (size_t i = 0; i < m && i < 60 && p.n < SIZE_POOL - 1000; i++) {   // the constants of the most frequent lines
-    int kinds = 1; for (int j = 0; j < numbers; j++) kinds *= 3;
+  if (move == NO_MOVE) for (size_t i = 0; i < m && i < OFTEN && p.n < SIZE_POOL - 1000; i++) {   // the constants of the most frequent lines
     for (int x = 1; x < kinds; x++) {
       Candidate c = { .w = eff[i] }; int ok = 1;
       for (int j = 0, r = x; j < numbers; j++, r /= 3) if (r % 3) {
