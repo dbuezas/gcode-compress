@@ -11,7 +11,6 @@ stops and sends nothing. A copy of that G-code is kept in ~/.gcode-compress/ to 
 """
 import argparse
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -49,13 +48,10 @@ def main(argv=None):
     keep = Path.home() / '.gcode-compress'
     keep.mkdir(exist_ok=True)
     copy = keep / f'failed-{time.strftime("%Y%m%d-%H%M%S")}.gcode'
-    shutil.copyfile(src, copy)
+    copy.write_bytes(text)
     print(f'{src}: CHECK FAILED, {e}: not sent. The G-code is kept in {copy}', file=sys.stderr)
     return 1
-  dst = src if in_place else Path(a.output)
-  tmp = dst.with_name(dst.name + '.compress-tmp')
-  tmp.write_bytes(out)
-  os.replace(tmp, dst)
+  (src if in_place else Path(a.output)).write_bytes(out)  # not by renaming a new file: a link and the permissions stay
   print(f'{src}: {len(text)} -> {len(out)} bytes ({100 * len(out) / max(len(text), 1):.0f}%) in '
         f'{time.monotonic() - t0:.2f} s, checked: decodes to the original', file=sys.stderr)
   return 0
