@@ -69,6 +69,8 @@ OrcaSlicer 2.5 and later can run Python plugins, and install their packages by t
 2. Plugins > Install local plugin: choose that file. Then turn it on.
 3. Process settings > Others > Slicing Pipeline Plugin, in Advanced mode: `gcode-compress`.
 
+To update it, install the new file the same way and restart OrcaSlicer: until then it runs the old version.
+
 It compresses uploads with the default options. To change them, edit the plugin's configuration in the Plugins
 dialog. They are the same as the [command's](#options):
 
