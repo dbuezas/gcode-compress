@@ -114,7 +114,7 @@ static int read_line(const uint8_t *s, size_t len, Text *t, Number *number) {
     const size_t whole_digits = k - whole;
     size_t decimals = 0;
     if (s[k] == '.' && is_digit(s[k + 1]))
-      for (k++; is_digit(s[k]) && decimals <= DIGITS; decimals++) v = v * 10 + (s[k++] - '0');
+      for (k++; is_digit(s[k]) && whole_digits + decimals <= DIGITS; decimals++) v = v * 10 + (s[k++] - '0');
     // too long, "007" or "-0"
     if (whole_digits + decimals > DIGITS || decimals > 9 || v > MOST || (whole_digits > 1 && s[whole] == '0') || (!v && s[i] == '-')) goto as_text;
     t->letter[t->numbers] = t->len ? t->text[t->len - 1] : 0;
@@ -1012,7 +1012,7 @@ static uint64_t e_bits(const Plan *p, const File *f, int32_t driver, int32_t slo
     if (e->text == driver) {
       const Number *number = &f->number[f->line[e->line].first];
       int64_t now = number->v;
-      for (int j = number->decimals; j < f->text[driver].decimals; j++) now *= 10;
+      for (int j = number->decimals; j < f->text[driver].decimals && llabs(now) <= MOST; j++) now *= 10;
       const int32_t change = (int32_t)(now - v);
       Look k; look(&m, &change, DRIVER, &k); go_on(&m, &k, &change, DRIVER);
       *more += value_size(change) - value_size(d[0]);
@@ -1585,7 +1585,8 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
       memset(&u, 0, sizeof(u));
       NEXT(s); NEXT(place); NEXT(u.follower);
       u.layouts = s >> 5; s &= 31;
-      const int is_move = u.follower >> 5 & 1, start = (int)i;
+      const int is_move = u.follower >> 5 & 1;
+      const size_t start = i;
       int size = 0;
       uint8_t text[TEXT_SIZE];
       do { if (size == TEXT_SIZE) return BAD; NEXT(c); text[size++] = c; } while (c != '\n');
