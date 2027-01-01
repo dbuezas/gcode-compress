@@ -12,16 +12,23 @@ G-code, byte for byte.
 | `--compressor=heatshrink`      | 1723 KB | 2.1x |
 
 It takes a fraction of a second. Before it writes anything, it decodes the data the way Marlin does and
-compares it with the original. If they differ, it fails, and the slicer sends nothing.
+compares it with the original. If they differ, it fails, the slicer sends nothing,
+and the command keeps a copy of the G-code in `~/.gcode-compress/`.
 
-The printer needs a Marlin with `BINARY_FILE_TRANSFER` and `BINARY_FILE_TRANSFER_GCODE_DELTA`, and a host that
-sends the file with that protocol. For a Marlin without G-code delta there is `--compressor=heatshrink`.
+The printer needs a Marlin with `BINARY_FILE_TRANSFER`, and a host that sends the file with that protocol.
+
+**G-code delta is not in the official Marlin yet.** It needs the changes of
+[this pull request](https://github.com/MarlinFirmware/Marlin/pull/29171), with
+`BINARY_FILE_TRANSFER_GCODE_DELTA` turned on. Any other Marlin with `BINARY_FILE_TRANSFER` needs
+`--compressor=heatshrink`.
 
 Hosts that send it:
 
 - [Marlink](https://github.com/dbuezas/marlink) (WiFi, on an ESP32 or ESP8266): upload from the slicer as usual.
-- USB or serial: Marlin's `buildroot/share/scripts/MarlinBinaryProtocol.py`
-  (`python MarlinBinaryProtocol.py /dev/ttyUSB0 file.gcode --baud=250000`).
+- USB or serial: `buildroot/share/scripts/MarlinBinaryProtocol.py` from the same
+  [pull request](https://github.com/MarlinFirmware/Marlin/pull/29171). The one in the official Marlin has no
+  command line yet. It needs `pip install pyserial`:
+  `python MarlinBinaryProtocol.py /dev/ttyUSB0 file.gcode --baud=250000`.
 - Not OctoPrint itself: it sends files to the SD card as text (`M28`), so a compressed file would arrive as
   garbage.
 
@@ -38,11 +45,17 @@ Raspberry Pi, and musl such as Alpine). Elsewhere, pip builds the C module from 
 
 ### PrusaSlicer, OrcaSlicer, Bambu Studio, SuperSlicer
 
-Post-processing scripts (PrusaSlicer: Print Settings > Output options; Orca and Bambu: Process > Others): the full path of the `gcode-compress` command
-(`which gcode-compress`; on Windows, `where gcode-compress` gives a `.exe`). Options go after it:
+Enter the full path of the `gcode-compress` command as a post-processing script:
+
+- PrusaSlicer and SuperSlicer: Print Settings > Output options > Post-processing scripts, in Expert mode.
+- OrcaSlicer and Bambu Studio: Process > Others > Post-processing scripts, in Advanced mode.
+
+`which gcode-compress` shows the path, on Windows `where.exe gcode-compress`. Options go after it. A path with
+spaces needs quotes:
 
 ```
-/Users/me/.local/bin/gcode-compress --low-ram
+/Users/me/.local/bin/gcode-compress --compressor=heatshrink
+"C:\Users\John Smith\.local\bin\gcode-compress.exe" --compressor=heatshrink
 ```
 
 These slicers say whether the file is uploaded or exported (`SLIC3R_PP_HOST`). Only an upload is compressed:
@@ -52,8 +65,9 @@ an exported file stays plain G-code, so other tools can still read it.
 
 OrcaSlicer 2.5 and later can run Python plugins, and install their packages by themselves:
 
-1. Plugins > Install local plugin: [`orca/gcode-compress.py`](orca/gcode-compress.py). Then turn it on.
-2. Process settings > Others > Slicing Pipeline Plugin: `gcode-compress`.
+1. Download [`gcode-compress.py`](https://github.com/dbuezas/gcode-compress/blob/main/orca/gcode-compress.py) (the button "Download raw file").
+2. Plugins > Install local plugin: choose that file. Then turn it on.
+3. Process settings > Others > Slicing Pipeline Plugin, in Advanced mode: `gcode-compress`.
 
 It compresses uploads with the default options. To change them, edit the plugin's configuration in the Plugins
 dialog. They are the same as the [command's](#options):
@@ -84,13 +98,13 @@ A 7-byte header and the data. The header: `0, 'G', 'C'`, then `'N', 0, 0, 1` for
 heatshrink (its window and lookahead bits). The host reads the header, puts the format in the OPEN packet, and sends
 the data as it is.
 
-- G-code delta ([gcode_delta.h](src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
+- G-code delta ([gcode_delta.h](https://github.com/dbuezas/gcode-compress/blob/main/src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
   without its numbers) and the differences of its numbers, in as few bits as they need. Marlin works out E from the
   length of the move, so only what is left of it is sent. A move that is like one of the last 2048 (the wall next to it, the
   layer below) is sent as the difference to that one. Such moves are parallel, so a different length is only sent once,
   not for X and for Y.
   With `--low-ram` only the last 4 moves count, and the rest of the format is the same.
-- Heatshrink ([heatshrink.h](src/gcode_compress/heatshrink.h)): LZSS.
+- Heatshrink ([heatshrink.h](https://github.com/dbuezas/gcode-compress/blob/main/src/gcode_compress/heatshrink.h)): LZSS.
 
 ## In Python
 
