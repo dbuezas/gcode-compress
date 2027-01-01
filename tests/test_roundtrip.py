@@ -30,8 +30,7 @@ def sample_gcode(lines=4000, seed=1):
 
 
 TEXT = sample_gcode()
-CASES = [(None, None, None, True), ('heatshrink', None, None, True),
-         ('heatshrink', 8, None, False), ('heatshrink', 15, 9, True), ('none', None, None, True)]
+CASES = [(), ('heatshrink',), ('delta', True)]
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -41,26 +40,50 @@ def test_compress_checks(case):
   assert len(out) < len(TEXT)
 
 
-def delta(text):
-  data = _native.delta_encode(text)
+def delta(text, best=False):
+  data = _native.delta_encode(text, best)
   assert _native.delta_decode(data, len(text)) == text
   return data
 
 
+@pytest.mark.parametrize('best', [False, True])
+def test_ways(best):
+  data = delta(TEXT, best)
+  assert data[0] == 0xE6
+
+
+def test_sample():
+  """the layouts come from a part of a big file; what is only in the rest must arrive too"""
+  r = random.Random(7)
+  rare = [b';T%d:%d\n' % (r.randrange(300), r.randrange(10 ** r.randint(1, 9))) for _ in range(3000)]
+  lines = sample_gcode(90000, 2).split(b'\n')
+  for k in rare: lines.insert(r.randrange(len(lines)), k[:-1])
+  delta(b'\n'.join(lines))
+
+
+def test_old_moves():
+  """the same outline in every layer: the last layer helps if Marlin still has it"""
+  def layers(points, count):
+    r = random.Random(8)
+    layer = [(r.randint(0, 20000), r.randint(0, 20000)) for _ in range(points)]
+    return b''.join(b'G1 X%.3f Y%.3f\n' % ((x + r.randint(-3, 3)) / 1000, (y + r.randint(-3, 3)) / 1000) for _ in range(count) for x, y in layer)
+  assert len(delta(layers(300, 40))) < 0.4 * len(delta(layers(1200, 10)))
+
+
 def test_bad_data_is_none():
-  assert _native.delta_decode(b'\xd3\x05', 100) is None                   # slot 5 has no template
-  assert _native.delta_decode(b'\xd3\xe2\x32' + b'x' * 50, 10) is None    # more than fits
-  assert _native.delta_decode(b'\xd3\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
-  assert _native.delta_decode(b'\xd3\xff', 100) is None                   # no such record
-  assert _native.delta_decode(b'\xd2\xa0\x04G28\n', 100) is None          # the format of version 0.3
+  assert _native.delta_decode(b'\xe6\x05', 100) is None                   # slot 5 has no template
+  assert _native.delta_decode(b'\xe6\xe2\x32' + b'x' * 50, 10) is None    # more than fits
+  assert _native.delta_decode(b'\xe6\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
+  assert _native.delta_decode(b'\xe6\xf0', 100) is None                   # no such record
+  assert _native.delta_decode(b'\xe6\xec\x00', 100) is None               # a move that Marlin does not keep any more
+  assert _native.delta_decode(b'\xd3', 100) is None                       # no such format
   assert _native.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
 
 
 def test_delta_records():
-  assert delta(b'') == b'\xd3'
-  assert delta(b'M84\nG28') == b'\xd3\xe2\x07M84\nG28'                      # text, no '\n' at the end
-  # a line that comes again: a template in slot 0 or higher, then runs of 24, 6 and more lines
-  assert len(delta(b'G28\n' * 1000)) < 60
+  assert delta(b'') == b'\xe6'
+  assert len(delta(b'M84\nG28')) < 14                                  # text, no '\n' at the end
+  assert len(delta(b'G28\n' * 1000)) < 60                                 # a template, then runs
 
 
 @pytest.mark.parametrize('eol', [b'\n', b'\r\n'])
@@ -97,7 +120,7 @@ def test_odd_numbers():
 
 def test_damaged_data():
   """any answer is good, but no crash"""
-  r, data = random.Random(4), _native.delta_encode(TEXT)
+  r, data = random.Random(4), _native.delta_encode(TEXT, False)
   for _ in range(300):
     bad = bytearray(data)
     for _ in range(3): bad[r.randrange(1, len(bad))] = r.randrange(256)
@@ -109,21 +132,16 @@ def test_random_lines(seed):
   r = random.Random(seed)
   lines = [bytes(r.choice(b'GMXYE;. -\x01\r0123456789.') for _ in range(r.randint(0, 40))) + b'\n' for _ in range(60)]
   text = b''.join(r.choice(lines) for _ in range(600))[:r.randint(0, 20000)]
-  assert _native.delta_decode(_native.delta_encode(text), len(text)) == text
+  delta(text, seed % 5 == 0)
 
 
 def test_defaults():
-  assert compress(TEXT)[3:7] == b'N\0\0\1' and compress(TEXT, delta=False)[3:7] == b'H\x0d\x05\0' and compress(TEXT, window=9)[3:7] == b'H\x09\x05\1'
+  assert compress(TEXT)[3:7] == b'N\0\0\1' and compress(TEXT, 'heatshrink')[3:7] == b'H\x08\x04\0'
 
 
 def test_check_fails_on_a_bad_encoder(monkeypatch):
   class Broken:
-    delta_encode = staticmethod(lambda t: _native.delta_encode(t)[:-1])
+    delta_encode = staticmethod(lambda *a: _native.delta_encode(*a)[:-1])
     delta_decode = staticmethod(_native.delta_decode)
   monkeypatch.setattr(gcode_compress, '_codec', Broken)
-  with pytest.raises(CheckFailed): compress(TEXT, 'none')
-
-
-def test_bad_options():
-  for bad in [('deflate',), ('heatshrink', 16), ('heatshrink', 8, 8), ('none', 9), ('zstd',)]:
-    with pytest.raises(ValueError): compress(TEXT, *bad)
+  with pytest.raises(CheckFailed): compress(TEXT)

@@ -47,23 +47,19 @@ def test_defaults(run):
 
 
 @pytest.mark.parametrize('config, header', [
-  ({'compressor': 'heatshrink'}, b'\x00GCH\x0d\x05\x01'),   # the default until 0.3: in saved configurations
-  ({'compressor': 'none'}, b'\x00GCN\x00\x00\x01'),
-  ({'window': 8}, b'\x00GCH\x08\x04\x01'),
-  ({'delta': False}, b'\x00GCH\x0d\x05\x00'),
-  ({'compressor': 'heatshrink', 'window': 8}, b'\x00GCH\x08\x04\x01'),
+  ({'best': True}, b'\x00GCN\x00\x00\x01'),
+  ({'compressor': 'heatshrink'}, b'\x00GCH\x08\x04\x00'),
 ])
 def test_options(run, config, header):
   status, _, out = run(config)
   assert status == 'success' and out[:7] == header
 
 
-@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'window': 99}, {'window': '13'}, {'compresor': 'none'}, '[1]'])
+@pytest.mark.parametrize('config', [{'compressor': 'zip'}, {'bets': True}, '[1]'])
 def test_bad_options_send_nothing(run, config):
   status, message, out = run(config)
   assert status == 'fatal' and 'not sent' in message and out == TEXT
 
 
 def test_stays_plain(run):
-  assert run({'compressor': 'none', 'delta': False})[::2] == ('skipped', TEXT)
   assert run(host='File')[::2] == ('skipped', TEXT)
