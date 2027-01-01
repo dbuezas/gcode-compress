@@ -30,7 +30,7 @@ def sample_gcode(lines=4000, seed=1):
 
 
 TEXT = sample_gcode()
-CASES = [(), ('heatshrink',), ('delta', True)]
+CASES = [(), ('heatshrink',), ('delta', True), ('delta', False, True), ('delta', True, True)]
 
 
 @pytest.mark.parametrize('case', CASES)
@@ -40,8 +40,8 @@ def test_compress_checks(case):
   assert len(out) < len(TEXT)
 
 
-def delta(text, best=False):
-  data = _native.delta_encode(text, best)
+def delta(text, best=False, low_ram=False):
+  data = _native.delta_encode(text, best, low_ram)
   assert _native.delta_decode(data, len(text)) == text
   return data
 
@@ -49,7 +49,7 @@ def delta(text, best=False):
 @pytest.mark.parametrize('best', [False, True])
 def test_ways(best):
   data = delta(TEXT, best)
-  assert data[0] == 0xE6
+  assert data[0] == 0xE7
 
 
 def test_sample():
@@ -67,31 +67,43 @@ def test_old_moves():
     r = random.Random(8)
     layer = [(r.randint(0, 20000), r.randint(0, 20000)) for _ in range(points)]
     return b''.join(b'G1 X%.3f Y%.3f\n' % ((x + r.randint(-3, 3)) / 1000, (y + r.randint(-3, 3)) / 1000) for _ in range(count) for x, y in layer)
-  assert len(delta(layers(300, 40))) < 0.4 * len(delta(layers(1200, 10)))
+  assert len(delta(layers(300, 40))) < 0.4 * len(delta(layers(2400, 5)))
+
+
+def test_low_ram():
+  """never more than 4 moves back: no old move from the last layer"""
+  r = random.Random(8)
+  layer = [(r.randint(0, 20000), r.randint(0, 20000)) for _ in range(300)]
+  text = b''.join(b'G1 X%.3f Y%.3f\n' % (x / 1000, y / 1000) for _ in range(40) for x, y in layer)
+  assert len(delta(text)) < 0.4 * len(delta(text, low_ram=True))
 
 
 def test_bad_data_is_none():
-  assert _native.delta_decode(b'\xe6\x05', 100) is None                   # slot 5 has no template
-  assert _native.delta_decode(b'\xe6\xe2\x32' + b'x' * 50, 10) is None    # more than fits
-  assert _native.delta_decode(b'\xe6\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
-  assert _native.delta_decode(b'\xe6\xf0', 100) is None                   # no such record
-  assert _native.delta_decode(b'\xe6\xec\x00', 100) is None               # a move that Marlin does not keep any more
+  assert _native.delta_decode(b'\xe7\x05', 100) is None                   # slot 5 has no template
+  assert _native.delta_decode(b'\xe7\xe2\x32' + b'x' * 50, 10) is None    # more than fits
+  assert _native.delta_decode(b'\xe7\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
+  assert _native.delta_decode(b'\xe6\xe2\x01\n', 100) is None            # the format of version 0.5
+  assert _native.delta_decode(b'\xe7\xf0', 100) is None                   # no such record
+  assert _native.delta_decode(b'\xe7\xe5\x00', 100) is None               # nor this one
   assert _native.delta_decode(b'\xd3', 100) is None                       # no such format
   assert _native.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
 
 
 def test_delta_records():
-  assert delta(b'') == b'\xe6'
+  assert delta(b'') == b'\xe7'
   assert len(delta(b'M84\nG28')) < 14                                  # text, no '\n' at the end
   assert len(delta(b'G28\n' * 1000)) < 60                                 # a template, then runs
 
 
-@pytest.mark.parametrize('eol', [b'\n', b'\r\n'])
-def test_thumbnail(eol):
-  r = random.Random(3)
-  digits = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-  text = b''.join(b'; ' + bytes(r.choice(digits) for _ in range(n)) + eol for n in [78] * 50 + [80, 81, 77, 76, 20, 5])
-  assert len(delta(text)) < 0.8 * len(text)
+def test_lines_side_by_side():
+  """long lines next to each other, each a bit longer: only the length differs, so X and Y together take little"""
+  out, x, y = [], 0, 0
+  for i in range(3000):
+    n = (20000 + 7 * i % 9000) * (1 if i % 2 else -1)
+    for dx, dy in ((n, n // 2), (-179, 358)):
+      x += dx; y += dy
+      out.append(b'G1 X%.3f Y%.3f\n' % (x / 1000, y / 1000))
+  assert len(delta(b''.join(out))) < 2.6 * len(out)
 
 
 @pytest.mark.parametrize('relative', [False, True])
@@ -120,7 +132,7 @@ def test_odd_numbers():
 
 def test_damaged_data():
   """any answer is good, but no crash"""
-  r, data = random.Random(4), _native.delta_encode(TEXT, False)
+  r, data = random.Random(4), _native.delta_encode(TEXT, False, False)
   for _ in range(300):
     bad = bytearray(data)
     for _ in range(3): bad[r.randrange(1, len(bad))] = r.randrange(256)

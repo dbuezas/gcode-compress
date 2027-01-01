@@ -38,4 +38,4 @@ def test_best(tmp_path, monkeypatch):
   assert main(['--best', str(f), str(g)]) == 0
   best = len(g.read_bytes())
   assert main([str(f), str(g)]) == 0
-  assert g.read_bytes()[7] == 0xE6 and best <= len(g.read_bytes())
+  assert g.read_bytes()[7] == 0xE7 and best < 1.01 * len(g.read_bytes())

@@ -6,14 +6,14 @@ the OPEN packet and sends the data as it is. Marlin decodes it while it writes t
 the original G-code byte for byte.
 
 G-code delta (gcode_delta.h): each line becomes a template (the line without its numbers) and the differences of its
-numbers, for a move also to one of the last 1024 moves. Heatshrink (LZSS) is for a Marlin without G-code delta.
+numbers, for a move also to one of the last 2048 moves. Heatshrink (LZSS) is for a Marlin without G-code delta.
 
 Before it returns, compress() decodes the data the way Marlin does and compares it with the original: a bug in
 an encoder must stop the upload, not spoil a print.
 """
 from . import _native as _codec
 
-__version__ = '0.5.0'
+__version__ = '0.6.0'
 
 MAGIC = b'\x00GC'
 HEADER_SIZE = 7
@@ -29,13 +29,13 @@ def is_compressed(data):
   return data[:3] == MAGIC
 
 
-def compress(text, compressor='delta', best=False):
-  """G-code -> header + data. best: only for delta. ValueError for an unknown compressor, CheckFailed if it does not
+def compress(text, compressor='delta', best=False, low_ram=False):
+  """G-code -> header + data. best, low_ram: only for delta. ValueError for an unknown compressor, CheckFailed if it does not
   decode to text."""
   if compressor not in COMPRESSORS: raise ValueError(f'compressor: one of {", ".join(COMPRESSORS)}')
   # then decode it the way Marlin does
   if compressor == 'delta':
-    data = _codec.delta_encode(text, bool(best))
+    data = _codec.delta_encode(text, bool(best), bool(low_ram))
     back = _codec.delta_decode(data, len(text))
   else:
     data = _codec.heatshrink_encode(text, WINDOW, LOOKAHEAD)

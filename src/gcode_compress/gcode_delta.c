@@ -9,7 +9,7 @@
 
 #define CLONES 1           // the most templates that get a second slot
 #define MOST_CONSTS 13
-enum { BACK = 0xE8, START = 0xE6, NOTHING = 0xFF, NEW_TEMPLATE = 0xE0, NEW_FORMAT = 0xE1, TEXT = 0xE2, BASE64 = 0xE3, FRONT = 0xE4 };  // records
+enum { BACK = 0xE8, START = 0xE7, NOTHING = 0xFF, NEW_TEMPLATE = 0xE0, NEW_FORMAT = 0xE1, TEXT = 0xE2 };  // records
 enum { TRIM = 0x10, NO_ZERO = 0x20, SHARED = 0x40, FRESH = 0x80 };                          // format bits, here; format_byte() is what is sent
 #define SLOTS 32
 #define NUMBERS 6          // the most numbers in a template
@@ -26,7 +26,8 @@ enum { TRIM = 0x10, NO_ZERO = 0x20, SHARED = 0x40, FRESH = 0x80 };              
 #define WIDEST 17          // the most bits in a field
 #define NONE 7             // no number
 #define NO_MOVE 0xFF
-#define PAST 1024          // the moves that Marlin keeps
+#define PAST 2048          // the moves that Marlin keeps
+#define PAST_LOW_RAM 4     // and with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM
 #define DRIVER 0xFE        // in a template with one number: it moves the factor
 #define MOST 9999999999ll      // number: DIGITS digits
 #define BIGGEST 2147470000ll  // difference: Marlin adds up to 9999 to it, in 32 bits
@@ -44,7 +45,7 @@ static int bits_of(uint32_t v) {                                // 1 + the highe
 // ---- memory: when there is none left, everything is freed, and gcode_delta_encode() returns NULL
 
 typedef struct Block { struct Block *next, *before; } Block;    // in front of what get() gives
-typedef struct { jmp_buf none_left; Block blocks; uint8_t *best; } Heap;   // best: the smallest output so far
+typedef struct { jmp_buf none_left; Block blocks; uint8_t *best; size_t window; } Heap;   // best: the smallest output so far; window: how many moves back it may look
 
 static void release(void *p) {
   if (!p) return;
@@ -538,18 +539,27 @@ typedef struct {                                             // as in Marlin
 static int32_t plus(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }      // in 32 bits, more is cut off
 static int32_t minus(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
 
-enum { PREDICTORS = 3 };                                     // none; the last move; an older one
-typedef struct { int32_t dx, dy, e, x[PREDICTORS], y[PREDICTORS]; uint32_t l, shift; } Look;   // a line: its move, the E that the factor gives; x, y: what each predictor says
+enum { PREDICTORS = 3 };                                     // the most
+typedef struct { int32_t dx, dy, e, x[PREDICTORS], y[PREDICTORS]; uint32_t l, shift; } Look;   // a line: its move, the E that the factor gives; x, y: what is left after each predictor
+
+// What is left of a move after an older one (a, b): the number of the longer axis first, then the other one after it has gone along
+// in the same direction. Lines next to each other are parallel, but not as long as each other
+static inline void along(int32_t x, int32_t y, int32_t a, int32_t b, int32_t *first, int32_t *second) {
+  if (abs(b) > abs(a)) { int32_t t = a; a = b; b = t; t = x; x = y; y = t; }
+  const int32_t r = minus(x, a);
+  *first = r; *second = minus(y, b);
+  if (a && r >= -65536 && r < 65536) *second = minus(*second, (int32_t)((uint32_t)r * (uint32_t)b) / a);      // or it is too wide for a layout
+}
 
 static void start_moves(Move *m) { memset(m, 0, sizeof(*m)); m->back = 4; }
 
 static inline void look(const Move *m, const int32_t *d, uint8_t move, Look *k) {
   memset(k, 0, sizeof(*k));
   if (move == NO_MOVE) return;
-  if (move == DRIVER) { k->x[1] = (int32_t)m->step; k->x[2] = minus(0, m->step); return; }
+  if (move == DRIVER) { k->x[1] = minus(d[0], m->step); k->x[2] = plus(d[0], m->step); return; }
   k->dx = d[move & 7]; k->dy = d[(move & 7) + 1];
-  k->x[1] = m->dx; k->y[1] = m->dy;
-  { const int16_t *b = m->past[(m->past_at - m->back) % PAST]; k->x[2] = b[0]; k->y[2] = b[1]; }
+  const int16_t *old = m->past[(m->past_at - m->back) % PAST];
+  along(k->dx, k->dy, old[0], old[1], &k->x[1], &k->y[1]);
   if (!has_e(move)) return;
   k->l = get_length(k->dx, k->dy, &k->shift);
   k->e = (int32_t)(((k->l * m->factor >> k->shift) + 2048) >> 12);
@@ -572,7 +582,7 @@ static inline void go_on(Move *m, const Look *k, const int32_t *d, uint8_t move)
 }
 static void defined(Move *m, uint8_t move, int32_t slope) { if (move == DRIVER) { m->drive = m->step = 0; m->slope = slope; } }
 
-// One line for fit(): the width of every number, 8 bits each; then with E predicted, and X and Y with predictors 1 and 2
+// One line for fit(): the width of every number, 8 bits each; then with E predicted, and X and Y with each predictor
 // k: for every number 4 bits: which of its frequent differences this is, and 4 bits: which of its frequent values (0: none)
 typedef struct { uint64_t w, k; uint8_t bytes, e, x[2], y[2], none[2]; uint32_t count; } Widths;
 #define HIGH 0x8080808080808080ull
@@ -583,7 +593,8 @@ typedef struct { uint64_t w, k, mask; uint8_t bits, pred; } Candidate;          
 #define FREQUENT 6
 typedef struct { int32_t v[NUMBERS][2][FREQUENT]; uint8_t n[NUMBERS][2]; } Frequent;     // the most frequent differences [0] and values [1]
 
-static int predictors(uint8_t move) { return move == NO_MOVE ? 1 : PREDICTORS; }
+// For a move: none, or an older move. For a driver: none, its last difference, or that one negative
+static int predictors(uint8_t move) { return move == NO_MOVE ? 1 : move == DRIVER ? 3 : 2; }
 static uint64_t with(const Widths *u, int pred, int move) {
   uint64_t w = u->w;
   if (has_e(move)) w = put_width(w, move >> 3, u->e);
@@ -763,9 +774,9 @@ static void line_widths(const int32_t *d, int numbers, int move, const Look *k, 
   for (int j = 0; j < numbers; j++) { w->w |= (uint64_t)width_of(d[j]) << 8 * j; w->bytes += (uint8_t)value_size(d[j]); }
   if (has_e(move)) w->e = (uint8_t)width_of(minus(d[move >> 3], k->e));
   for (int p = 1; p < predictors(move); p++) {
-    if (move == DRIVER) { w->x[p - 1] = (uint8_t)width_of(minus(d[0], k->x[p])); continue; }
-    w->x[p - 1] = (uint8_t)width_of(minus(d[move & 7], k->x[p]));
-    w->y[p - 1] = (uint8_t)width_of(minus(d[(move & 7) + 1], k->y[p]));
+    if (move == DRIVER) { w->x[p - 1] = (uint8_t)width_of(k->x[p]); continue; }
+    w->x[p - 1] = (uint8_t)width_of(k->x[p]);
+    w->y[p - 1] = (uint8_t)width_of(k->y[p]);
   }
 }
 
@@ -1051,10 +1062,6 @@ static int find_driver(Plan *p, File *f) {
 
 // ---- the records
 
-static int value64(uint8_t c) {
-  return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : is_digit(c) ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
-}
-
 typedef struct { uint8_t *o; uint64_t bits; int n; } Bits;                             // lowest bits first
 static void write_bits(Bits *b, uint32_t v, int n) {
   b->bits |= (uint64_t)(n < 32 ? v & ((1u << n) - 1) : v) << b->n;
@@ -1080,8 +1087,8 @@ static void put_line(Bits *o, const int32_t *d, const int32_t *v, const Text *x,
       const int pred = y->pred[h];
       memcpy(rest, d, x->numbers * sizeof(*d));
       if (has_e(x->move)) rest[x->move >> 3] = minus(rest[x->move >> 3], k.e);
-      if (pred && x->move == DRIVER) rest[0] = minus(rest[0], k.x[pred]);
-      else if (pred) { int32_t *xy = rest + (x->move & 7); xy[0] = minus(xy[0], k.x[pred]); xy[1] = minus(xy[1], k.y[pred]); }
+      if (pred && x->move == DRIVER) rest[0] = k.x[pred];
+      else if (pred) { int32_t *xy = rest + (x->move & 7); xy[0] = k.x[pred]; xy[1] = k.y[pred]; }
       for (int j = 0; j < x->numbers; j++) if (y->w[h][j] && y->w[h][j] < 32) write_bits(o, (uint32_t)rest[j], y->w[h][j]);
     }
   }
@@ -1101,27 +1108,6 @@ static uint8_t format_byte(uint8_t f) {
 }
 
 static int best_of(const uint32_t *c, int n) { int b = 0; for (int j = 1; j < n; j++) if (c[j] > c[b]) b = j; return b; }
-
-// A line as what is not the same as in the last one. Returns its size, 0: it can not go that way
-typedef struct { uint8_t line[64]; } Front;
-static int put_front(uint8_t *to, Front *f, const uint8_t *s, int len, int keep, int more) {   // more: the line goes on
-  int body = len - 1, k = 0, flags = 0;
-  if (more) { flags = 0xC0; body = len; }
-  else if (len > LONGEST || len < 1 || s[body] != '\n') return 0;
-  for (int j = 0; j < len && !more; j++) if (s[j] >= 0x80) flags = 0x40;
-  if (flags == 0x40) body = len;
-  else if (!more) {
-    if (body && s[body - 1] == '\r') { body--; flags = 0x80; }
-    if (!body) { body = len; flags = 0; }                    // nothing else: the end itself
-  }
-  while (k < 63 && k < body - 1 && f->line[k] == s[k]) k++;
-  if (body - k > RECORD - 6) return 0;
-  *to = (uint8_t)(k | flags);
-  memcpy(to + 1, s + k, body - k);
-  if (flags != 0x40) to[body - k] |= 0x80;
-  for (int j = k; j < body && j < keep; j++) if (s[j] != HOLE) f->line[j] = s[j];
-  return 1 + body - k;
-}
 
 static void start(Bits *b, uint8_t kind) { write_bits(b, kind, 8); fill_byte(b); }     // of a record: what follows is at whole bytes
 
@@ -1145,9 +1131,8 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
     }
     for (int s = 0; s < SLOTS; s++) if (def[s] != (size_t)-1) follow[def[s]] = (uint8_t)best_of(c[s], SLOTS);
   }
-  Front front = {{0}};
   Bits b = { out, 0, 0 };
-  uint8_t *text = NULL, *lines = NULL, *lines64 = NULL;  // the size of the open TEXT, FRONT or BASE64
+  uint8_t *text = NULL;                                      // the size of the open TEXT
   int now[SLOTS] = {0};
   Move m; start_moves(&m);
   size_t at = 0; int32_t line = 0;                           // where that line starts in the input
@@ -1160,10 +1145,10 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
       write_bits(&b, (uint32_t)((r > 6 ? 6 : r - 1) << 5 | e->slot), 8);
       if (r > 6) write_bits(&b, (uint32_t)r, 8);
       for (int k = 0; k < r; k++) put_line(&b, p->d + e[k].at, p->v + e[k].at, &f->text[e[k].text], &lay[e[k].text], &m);
-      i += r - 1; text = lines = lines64 = NULL;
+      i += r - 1; text = NULL;
       continue;
     }
-    if (e->kind != E_TEXT) text = lines = lines64 = NULL;
+    if (e->kind != E_TEXT) text = NULL;
     if (e->kind == E_FORMAT) { start(&b, NEW_FORMAT); *b.o++ = (uint8_t)(e->slot | e->k << 5); *b.o++ = format_byte(e->format[0]); continue; }
     if (e->kind == E_BACK) { start(&b, (uint8_t)(BACK | (e->at - 1) >> 8)); *b.o++ = (uint8_t)(e->at - 1); m.back = e->at; continue; }
     if (e->kind == E_TOP) { start(&b, NEW_FORMAT); *b.o++ = 0xE0; *b.o++ = e->k; continue; }
@@ -1173,7 +1158,7 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
       const int layouts = x->numbers ? y->n : 0;
       now[e->slot] = follow[i];
       start(&b, NEW_TEMPLATE); *b.o++ = (uint8_t)(e->slot | layouts << 5); *b.o++ = (uint8_t)e->place; *b.o++ = (uint8_t)(follow[i] | (x->move != NO_MOVE) << 5 | (layouts && y->nc) << 6 | (e->place >> 8) << 7);
-      b.o += put_front(b.o, &front, x->text, x->len, 0, 0);
+      memcpy(b.o, x->text, x->len); b.o += x->len;
       for (int j = 0; j < x->numbers; j++) *b.o++ = format_byte(e->format[j]);
       if (layouts && y->nc) *b.o++ = y->nc;
       if (x->move == DRIVER) for (int k = 0; k < 32; k += 8) *b.o++ = (uint8_t)((uint32_t)p->slope >> k);
@@ -1193,46 +1178,6 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
     for (; line < e->line; line++) at = (size_t)((const uint8_t*)memchr(in + at, '\n', n - at) - in) + 1;
     const uint8_t *s = in + at, *nl = memchr(s, '\n', n - at);
     const size_t len = nl ? (size_t)(nl - s) + 1 : n - at;
-    size_t m64 = 0;
-    if (nl && len > 20 && s[0] == ';' && s[1] == ' ') {
-      const size_t eol = 1 + (s[len - 2] == '\r');
-      m64 = len - 2 - eol;
-      if (m64 > 80) m64 = 0;
-      for (size_t j = 0; j < m64; j++) if (value64(s[2 + j]) < 0) { m64 = 0; break; }
-    }
-    if (m64) {
-      const uint8_t chars = (uint8_t)(m64 | (s[len - 2] == '\r' ? 0x80 : 0));
-      if (!lines64 || lines64[1] != chars || *lines64 == 255) { start(&b, BASE64); lines64 = b.o; *b.o++ = 0; *b.o++ = chars; }
-      ++*lines64;
-      uint32_t bits = 0; int have = 0;
-      for (size_t j = 0; j < m64; j++) { bits = bits << 6 | (uint32_t)value64(s[2 + j]); have += 6; if (have >= 8) { have -= 8; *b.o++ = (uint8_t)(bits >> have); } }
-      if (have) *b.o++ = (uint8_t)(bits << (8 - have));
-      text = lines = NULL;
-      continue;
-    }
-    lines64 = NULL;
-    uint8_t to[RECORD + 2]; const Front was = front;
-    const int k = put_front(to, &front, s, (int)(len < 1000 ? len : 1000), sizeof(front.line), 0), open = !lines || *lines == 255;
-    if (k && k + 2 * open <= (int)len + 2 * !text) {
-      if (open) { start(&b, FRONT); lines = b.o; *b.o++ = 0; }
-      ++*lines; memcpy(b.o, to, k); b.o += k; text = NULL;
-      continue;
-    }
-    front = was;
-    int plain = nl != NULL && len < 5000;                    // a long line: in pieces
-    for (size_t j = 0; j < len && plain; j++) plain = s[j] < 0x80;
-    if (plain) {
-      for (size_t j = 0; j < len;) {
-        const int left = (int)(len - j), more = left > RECORD - 6;
-        if (!lines || *lines == 255) { start(&b, FRONT); lines = b.o; *b.o++ = 0; }
-        ++*lines;
-        b.o += put_front(b.o, &front, s + j, more ? RECORD - 6 : left, sizeof(front.line), more);
-        j += more ? RECORD - 6 : (size_t)left;
-      }
-      text = NULL;
-      continue;
-    }
-    lines = NULL;
     for (size_t j = 0; j < len;) {
       if (!text || *text == RECORD - 4) { start(&b, TEXT); text = b.o; *b.o++ = 0; }
       size_t q = RECORD - 4u - *text; if (q > len - j) q = len - j;
@@ -1269,15 +1214,13 @@ static uint8_t *find_relative(const File *f) {
   return relative;
 }
 
-// ---- the ring: how many moves back predictor 2 looks, for every move. A search over time: each state is a distance D, and a change of
+// ---- the ring: how many moves back the older move is, for every move. A search over time: each state is a distance D, and a change of
 // D costs HINT bits. The candidates for D come from hashes of the old moves: by where they started, and by their vector and the
 // one before. Then BACK records go in front of the moves where D changes.
-// How hard it looks. states; new D for each move; old moves looked at for each hash; cells around the move;
-// the bits that a new D must be able to save in this move
-typedef struct { int beam, found, looks, cells, worth; } Effort;
-#define BEAM 6             // the most states
-#define FOUND 4            // the most new D
-static const Effort hard = { BEAM, FOUND, 8, 4, 1 }, quick = { 3, 2, 4, 1, 12 };
+// The most states; new D for each move; old moves looked at for each hash
+#define BEAM 6
+#define FOUND 4
+#define LOOKS 8
 #define HINT 26            // what a change of D costs: the record, and the run that it cuts
 #define HSIZE 65536
 typedef struct { uint32_t event; int32_t dx, dy, x, y; } Mv;
@@ -1298,17 +1241,17 @@ static void costs(Cost *c, const Mv *m, const Widths *w, const Text *x, const La
   const uint64_t u = with(w, 0, x->move);          // E predicted
   int best = w->bytes * 8 + (lay && lay->n ? SELECT : 0), least;
   if (lay) {
-    for (int k = 0; k < lay->n; k++) if (lay->pred[k] != 2 && lay->bits[k] < best && in_layout(with(w, lay->pred[k], x->move), lay->fast[k])) best = lay->bits[k];
+    for (int k = 0; k < lay->n; k++) if (!lay->pred[k] && lay->bits[k] < best && in_layout(with(w, lay->pred[k], x->move), lay->fast[k])) best = lay->bits[k];
     least = best;
     for (int k = 0; k < lay->n; k++) {
-      if (lay->pred[k] != 2 || lay->bits[k] >= best || !in_layout(put_width(put_width(u, X, 0), X + 1, 0), lay->fast[k])) continue;
+      if (!lay->pred[k] || lay->bits[k] >= best || !in_layout(put_width(put_width(u, X, 0), X + 1, 0), lay->fast[k])) continue;
       c->wx[c->n] = lay->w[k][X]; c->wy[c->n] = lay->w[k][X + 1]; c->bits[c->n++] = lay->bits[k];
       if (lay->bits[k] < least) least = lay->bits[k];
     }
   }
   else {
     int fixed = SELECT;
-    for (int pred = 0; pred < 2; pred++) {
+    for (int pred = 0; pred < 1; pred++) {
       const uint64_t v = with(w, pred, x->move);
       int bits = SELECT;
       for (int j = 0; j < x->numbers; j++) bits += v >> 8 * j & 0xFF;
@@ -1324,7 +1267,8 @@ static inline int back_cost(const Cost *c, const Mv *m, size_t i, uint32_t d) {
   if (!c->n) return c->plain;
   int32_t hx = 0, hy = 0;
   if (d <= i) { hx = (int16_t)m[i - d].dx; hy = (int16_t)m[i - d].dy; }
-  const int wx = width_of((int64_t)c->dx - hx), wy = width_of((int64_t)c->dy - hy);
+  int32_t x, y; along(c->dx, c->dy, hx, hy, &x, &y);
+  const int wx = width_of(x), wy = width_of(y);
   int best = c->plain;
   if (c->n == 255) { const int b = c->wx[0] + wx + wy; return b < best ? b : best; }
   for (int k = 0; k < c->n; k++) if (wx <= c->wx[k] && wy <= c->wy[k] && c->bits[k] < best) best = c->bits[k];
@@ -1335,7 +1279,8 @@ typedef struct { uint32_t d, score, far; } Found;
 static void found(Found *c, int *nc, const Mv *m, size_t i, uint32_t j, int most) {
   const uint32_t d = (uint32_t)(i - j);
   for (int k = 0; k < *nc; k++) if (c[k].d == d) return;
-  const uint32_t score = (uint32_t)(width_of((int64_t)m[i].dx - (int16_t)m[j].dx) + width_of((int64_t)m[i].dy - (int16_t)m[j].dy));
+  int32_t x, y; along(m[i].dx, m[i].dy, (int16_t)m[j].dx, (int16_t)m[j].dy, &x, &y);
+  const uint32_t score = (uint32_t)(width_of(x) + width_of(y));
   const uint32_t far = (uint32_t)llabs((int64_t)m[j].x - m[i].x) + (uint32_t)llabs((int64_t)m[j].y - m[i].y);
   int at = *nc;
   if (at == most) {
@@ -1350,16 +1295,15 @@ static void found(Found *c, int *nc, const Mv *m, size_t i, uint32_t j, int most
 static uint32_t now_best(const State *s, int n) { uint32_t b = s[0].cost; for (int k = 1; k < n; k++) if (s[k].cost < b) b = s[k].cost; return b; }
 
 // The first time without layouts, and *by_line gets D for each line. The second time only what that has here and just ahead is tried
-static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **by_line, const Effort *effort) {
-  const int beam = effort->beam;
+static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **by_line) {
   const uint16_t *first = lay ? *by_line : NULL;
-  const size_t window = PAST;
+  const size_t window = f->heap->window;
   size_t moves = 0;
   for (size_t i = 0; i < p->n; i++) moves += p->e[i].kind == E_LINE && f->text[p->e[i].text].move < DRIVER;
   Mv *m = get(f->heap, (moves + 1) * sizeof(*m));
   int32_t *head = get(f->heap, 2 * HSIZE * sizeof(*head)), *head2 = head + HSIZE;     // of moves, + 1
   int32_t *next = get(f->heap, 2 * (moves + 1) * sizeof(*next)), *next2 = next + moves + 1;
-  Step *s = get(f->heap, (moves + 1) * beam * sizeof(*s));
+  Step *s = get(f->heap, (moves + 1) * BEAM * sizeof(*s));
   State before[BEAM] = {{0}};                            // of the move before, sorted: the best first
   int nb = 0;
   size_t n = moves, i = 0;
@@ -1395,7 +1339,7 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **b
       reached |= k <= c1.least && before[a].cost < before[0].cost + HINT;
       now[nn++] = (State){ before[a].cost + (uint32_t)k, before[a].back, (uint16_t)a };
     }
-    if (!reached && c1.n && c1.least + effort->worth <= c1.plain && (!nb || now_best(now, nn) >= before[0].cost + c1.least + effort->worth)) {
+    if (!reached && c1.n && c1.least < c1.plain && (!nb || now_best(now, nn) >= before[0].cost + c1.least + 1)) {
       Found c[FOUND]; int nc = 0;
       if (first) {
         static const uint8_t ahead[4] = { 0, 1, 3, 8 };
@@ -1404,12 +1348,12 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **b
       }
       else {
         const int sx = m[i].x >> 9 & 1 ? 1 : -1, sy = m[i].y >> 9 & 1 ? 1 : -1;     // the 4 nearest cells
-        for (int a = 0; a < effort->cells; a++) {
+        for (int a = 0; a < 4; a++) {
           int looked = 0;
-          for (int32_t j = head[cell_hash(cx + (a & 1 ? sx : 0), cy + (a & 2 ? sy : 0))] - 1; j >= 0 && i - (size_t)j <= window && looked < effort->looks; j = next[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j, effort->found);
+          for (int32_t j = head[cell_hash(cx + (a & 1 ? sx : 0), cy + (a & 2 ? sy : 0))] - 1; j >= 0 && i - (size_t)j <= window && looked < LOOKS; j = next[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j, FOUND);
         }
         int looked = 0;
-        if (i) for (int32_t j = head2[vector_hash(&m[i], &m[i - 1])] - 1; j >= 0 && i - (size_t)j <= window && looked < effort->looks; j = next2[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j, effort->found);
+        if (i) for (int32_t j = head2[vector_hash(&m[i], &m[i - 1])] - 1; j >= 0 && i - (size_t)j <= window && looked < LOOKS; j = next2[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j, FOUND);
       }
       for (int a = 0; a < nc + 2; a++) {                 // and one more or less than the best D: the layers differ a little
         const uint32_t d = a < nc ? c[a].d : nb ? before[0].back + (a == nc ? 1u : -1u) : 0;
@@ -1420,11 +1364,11 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **b
         else if (total < now[k].cost) { now[k].cost = total; now[k].from = 0; }
       }
     }
-    const int keep = nn < beam ? nn : beam;
+    const int keep = nn < BEAM ? nn : BEAM;
     for (int a = 0; a < keep; a++) {
       int best = a; for (int b = a + 1; b < nn; b++) if (now[b].cost < now[best].cost) best = b;
       const State o = now[a]; now[a] = now[best]; now[best] = o;
-      before[a] = now[a]; s[i * beam + (size_t)a] = (Step){ now[a].back, now[a].from };
+      before[a] = now[a]; s[i * BEAM + (size_t)a] = (Step){ now[a].back, now[a].from };
     }
     nb = keep;
     const uint32_t h = cell_hash(cx, cy); next[i] = head[h]; head[h] = (int32_t)i + 1;
@@ -1433,7 +1377,7 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay, uint16_t **b
   }
   // back through the states, then the events again, with the changes of D
   uint16_t *back = get(f->heap, (n + 1) * sizeof(*back));
-  for (size_t i = n, at = 0; i--;) { back[i] = s[i * beam + at].back; at = s[i * beam + at].from; }
+  for (size_t i = n, at = 0; i--;) { back[i] = s[i * BEAM + at].back; at = s[i * BEAM + at].from; }
   if (!lay) {
     *by_line = get(f->heap, (f->lines + 1) * sizeof(**by_line));
     for (size_t i = 0; i < n; i++) (*by_line)[p->e[m[i].event].line] = back[i];
@@ -1497,7 +1441,7 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
  
   q.driver = p.driver; q.slope = p.slope;
   uint16_t *by_line = NULL;
-  choose_back(&p, &g, NULL, &by_line, &hard);
+  choose_back(&p, &g, NULL, &by_line);
  
   Study s;
   study(&p, &g, &s);
@@ -1506,7 +1450,7 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
   release(p.d); release(p.v); release(p.e);
   make_plan(&q, &f, lay, relative);
   release(by_line); by_line = NULL;
-  choose_back(&q, &f, lay, &by_line, &quick);
+  choose_back(&q, &f, lay, &by_line);
  
   uint8_t *o = put_records(&q, &f, lay, in, n, size);
   return o;
@@ -1524,7 +1468,7 @@ static uint8_t *encode_best(Heap *heap, const uint8_t *in, size_t n, size_t *siz
   make_plan(&p, &f, lay, relative);      // without layouts, to see the differences
   if (find_driver(&p, &f)) make_plan(&p, &f, lay, relative);
   uint16_t *by_line = NULL;
-  choose_back(&p, &f, NULL, &by_line, &hard);
+  choose_back(&p, &f, NULL, &by_line);
   Study s;
   study(&p, &f, &s);
   Plan q = p; q.e = NULL; q.n = q.cap = 0; q.d = q.v = NULL;             // the plan with layouts: p still has the lines as they were
@@ -1540,7 +1484,7 @@ static uint8_t *encode_best(Heap *heap, const uint8_t *in, size_t n, size_t *siz
     if (way[w].clones) split(&p, &f, &s, lay, way[w].clones);
     link_lines(&f);
     make_plan(&q, &f, lay, relative);
-    choose_back(&q, &f, lay, &by_line, &hard);
+    choose_back(&q, &f, lay, &by_line);
     size_t z;
     uint8_t *o = put_records(&q, &f, lay, in, n, &z);
     if (heap->best && *size <= z) free(o); else { free(heap->best); heap->best = o; *size = z; }
@@ -1549,9 +1493,10 @@ static uint8_t *encode_best(Heap *heap, const uint8_t *in, size_t n, size_t *siz
   return heap->best;
 }
 
-uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int best, size_t *size) {
+uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int best, int low_ram, size_t *size) {
   Heap *heap = calloc(1, sizeof(*heap));
   if (!heap) return NULL;
+  heap->window = low_ram ? PAST_LOW_RAM : PAST;
   uint8_t *out = best ? encode_best(heap, in, n, size) : encode(heap, in, n, size);
   while (heap->blocks.next) release(heap->blocks.next + 1);
   free(heap);
@@ -1585,26 +1530,6 @@ static size_t print_number(int64_t v, uint8_t format, uint8_t *to) {
   return n;
 }
 
-// The text of a line as FRONT has it; own: without the end that was added. Returns where it ends in the input, 0: bad
-static size_t read_front(const uint8_t *in, size_t i, size_t n, const uint8_t *line, uint8_t *to, int *size, int *own) {
-  if (i == n) return 0;
-  const uint8_t c = in[i++];
-  int k = c & 63, new = 0;
-  memcpy(to, line, k);
-  for (;; new++) {
-    if (i == n || new == RECORD - 6 || k == LONGEST + 5) return 0;
-    uint8_t d = in[i++];
-    const int last = c >> 6 == 1 ? d == '\n' : d >> 7;
-    if (c >> 6 != 1) d &= 0x7F;
-    to[k++] = d;
-    if (last) break;
-  }
-  *own = k;
-  if (to[k - 1] != '\n' && c < 0xC0) { if (c & 0x80) to[k++] = '\r'; to[k++] = '\n'; }
-  *size = k;
-  return i;
-}
-
 size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
   const size_t BAD = (size_t)-1;
   Slot t[SLOTS];
@@ -1614,7 +1539,7 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
   memset(past, 0, sizeof(past));                   // the last moves, newest first
   uint32_t factor = 0, base = 0, drive = 0, drive_then = 0, step = 0, slope = 0;
   size_t i = 0, o = 0;
-  uint8_t c, line[64] = {0};
+  uint8_t c;
   memset(t, 0, sizeof(t));
 #define NEXT(c) do { if (i == n) return BAD; c = in[i++]; } while (0)
 #define BITS(v, w) do { v = 0; for (int j_ = 0; j_ < (w); j_++, bit++) { if (bit >> 3 >= n) return BAD; v |= (uint32_t)(in[bit >> 3] >> (bit & 7) & 1) << j_; } } while (0)
@@ -1639,34 +1564,6 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
       memcpy(out + o, in + i, c);
       i += c; o += c;
     }
-    else if (record == FRONT) {
-      uint8_t lines;
-      NEXT(lines);
-      while (lines--) {
-        uint8_t to[LONGEST + 8]; int size, own;
-        i = read_front(in, i, n, line, to, &size, &own);
-        if (!i || (size_t)size > cap - o) return BAD;
-        memcpy(out + o, to, size); o += size;
-        for (int k = 0; k < own && k < 64; k++) if (to[k] != HOLE) line[k] = to[k];
-      }
-    }
-    else if (record == BASE64) {
-      static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-      uint8_t size, lines;
-      NEXT(lines); NEXT(size);
-      if (!(size & 0x7F) || (lines && (size & 0x7F) > 80)) return BAD;   // 0: not from this encoder
-     while (lines--) {
-      uint32_t bits = 0;
-      PUT(';'); PUT(' ');
-      for (int k = 0, have = 0; k < (size & 0x7F); k++) {
-        if (have < 6) { NEXT(c); bits = bits << 8 | c; have += 8; }
-        have -= 6;
-        PUT(digits[bits >> have & 63]);
-      }
-      if (size & 0x80) PUT('\r');
-      PUT('\n');
-     }
-    }
     else if (record == NEW_FORMAT) {
       uint8_t s;
       NEXT(s); NEXT(c);
@@ -1689,10 +1586,9 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
       NEXT(s); NEXT(place); NEXT(u.follower);
       u.layouts = s >> 5; s &= 31;
       const int is_move = u.follower >> 5 & 1, start = (int)i;
-      int size, own_size;
-      uint8_t text[LONGEST + 8];
-      i = read_front(in, i, n, line, text, &size, &own_size);
-      if (!i || size > TEXT_SIZE) return BAD;
+      int size = 0;
+      uint8_t text[TEXT_SIZE];
+      do { if (size == TEXT_SIZE) return BAD; NEXT(c); text[size++] = c; } while (c != '\n');
       memcpy(u.text, text, size); u.len = (uint8_t)size;
       for (int k = 0; k < size; k++) if (text[k] == HOLE) {
         if (u.numbers == NUMBERS) return BAD;
@@ -1734,7 +1630,7 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
       u.used = 1; u.follower &= 31;
       t[s] = u;
     }
-    else if (record >= BACK && record < BACK + 4) { NEXT(c); back = (int)((record - BACK) << 8 | c) + 1; }
+    else if (record >= BACK && record < BACK + 8) { NEXT(c); back = (int)((record - BACK) << 8 | c) + 1; }
     else if (record >= 0xE0) return BAD;
     else {
      uint32_t v;
@@ -1780,10 +1676,15 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
       }
       else if (u->move != NO_MOVE) {
         int64_t *x = &d[u->move & 7], *y = x + 1;
-        const int32_t *last = past[(moves - 1) % PAST];
         const int pred = layout >= 0 ? u->pred[layout] : 0;
-        if (pred == 1) { *x = plus((int32_t)*x, last[0]); *y = plus((int32_t)*y, last[1]); }
-        if (pred >= 2) { *x = plus((int32_t)*x, (int16_t)past[(moves - back) % PAST][0]); *y = plus((int32_t)*y, (int16_t)past[(moves - back) % PAST][1]); }
+        if (pred) {
+          #define OLD(k, c) ((int16_t)past[(moves - (k)) % PAST][c])
+          int32_t a[2], first = (int32_t)*x, second = (int32_t)*y;
+          for (int c = 0; c < 2; c++) a[c] = OLD(back, c);
+          const int turned = abs(a[1]) > abs(a[0]);
+          if (a[turned]) second = plus(second, (int32_t)((uint32_t)first * (uint32_t)a[!turned]) / a[turned]);
+          x[turned] = plus(first, a[turned]); x[!turned] = plus(second, a[!turned]);
+        }
         const int32_t dx = (int32_t)*x, dy = (int32_t)*y;
         past[moves % PAST][0] = dx; past[moves++ % PAST][1] = dy;
        if (u->move >> 3 != NONE) {

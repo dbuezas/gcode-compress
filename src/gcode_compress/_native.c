@@ -24,12 +24,12 @@ static PyObject *to_bytes(uint8_t *buf, size_t n) {
 }
 
 static PyObject *delta_encode(PyObject *self, PyObject *args) {
-  const uint8_t *in; Py_ssize_t n; int best;
-  if (!PyArg_ParseTuple(args, "y#p", &in, &n, &best)) return NULL;
+  const uint8_t *in; Py_ssize_t n; int best, low_ram;
+  if (!PyArg_ParseTuple(args, "y#pp", &in, &n, &best, &low_ram)) return NULL;
   uint8_t *out;
   size_t k;
   Py_BEGIN_ALLOW_THREADS
-  out = gcode_delta_encode(in, (size_t)n, best, &k);
+  out = gcode_delta_encode(in, (size_t)n, best, low_ram, &k);
   Py_END_ALLOW_THREADS
   if (!out) return PyErr_NoMemory();
   return to_bytes(out, k);
@@ -73,7 +73,7 @@ static PyObject *hs_decode(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef methods[] = {
-  {"delta_encode", delta_encode, METH_VARARGS, "delta_encode(data, best) -> G-code delta data"},
+  {"delta_encode", delta_encode, METH_VARARGS, "delta_encode(data, best, low_ram) -> G-code delta data"},
   {"delta_decode", delta_decode, METH_VARARGS, "delta_decode(data, max) -> G-code, None if bad or longer than max"},
   {"heatshrink_encode", hs_encode, METH_VARARGS, "heatshrink_encode(data, window, lookahead) -> bytes"},
   {"heatshrink_decode", hs_decode, METH_VARARGS, "heatshrink_decode(data, window, lookahead, max) -> bytes, None if longer than max"},
