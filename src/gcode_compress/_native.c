@@ -50,7 +50,7 @@ static PyObject *delta_decode(PyObject *self, PyObject *args) {
 static PyObject *hs_encode(PyObject *self, PyObject *args) {
   const uint8_t *in; Py_ssize_t n; unsigned W, L;
   if (!PyArg_ParseTuple(args, "y#II", &in, &n, &W, &L)) return NULL;
-  uint8_t *out = malloc((size_t)n * 9 / 8 + 8);
+  uint8_t *out = malloc((size_t)n + (size_t)n / 8 + 8);
   if (!out) return PyErr_NoMemory();
   size_t k;
   Py_BEGIN_ALLOW_THREADS

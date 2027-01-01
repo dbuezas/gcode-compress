@@ -52,17 +52,17 @@ static void release(void *p) {
   b->before->next = b->next; if (b->next) b->next->before = b->before;
   free(b);
 }
-static void *get(Heap *h, size_t n) {                           // all 0
-  Block *b = calloc(1, sizeof(Block) + n);
+static void *get(Heap *h, size_t n, size_t size) {              // n of them, all 0
+  Block *b = n <= (SIZE_MAX - sizeof(Block)) / size ? calloc(1, sizeof(Block) + n * size) : NULL;
   if (!b) longjmp(h->none_left, 1);
   b->before = &h->blocks; b->next = h->blocks.next;
   if (b->next) b->next->before = b;
   h->blocks.next = b;
   return b + 1;
 }
-static void *bigger(Heap *h, void *p, size_t old, size_t n) {
-  void *q = get(h, n);
-  if (p) memcpy(q, p, old);
+static void *bigger(Heap *h, void *p, size_t old, size_t n, size_t size) {
+  void *q = get(h, n, size);
+  if (p) memcpy(q, p, old * size);
   release(p);
   return q;
 }
@@ -148,8 +148,8 @@ static int has_e(uint8_t move) { return move != NO_MOVE && move != DRIVER && mov
 typedef struct { int32_t *at; size_t size; } Texts;            // a hash table of texts, + 1
 static void more_room(File *f, Texts *x) {
   if ((size_t)f->texts != x->size / 2) return;
-  release(x->at); x->at = get(f->heap, (x->size *= 4) * sizeof(*x->at));
-  f->text = bigger(f->heap, f->text, f->texts * sizeof(Text), x->size / 2 * sizeof(Text));
+  release(x->at); x->at = get(f->heap, x->size *= 4, sizeof(*x->at));
+  f->text = bigger(f->heap, f->text, f->texts, x->size / 2, sizeof(Text));
   for (int32_t k = 0; k < f->texts; k++) { size_t h = f->text[k].hash & (x->size - 1); while (x->at[h]) h = (h + 1) & (x->size - 1); x->at[h] = k + 1; }
 }
 static int32_t find_text(File *f, Texts *x) {
@@ -216,17 +216,17 @@ static void bake(File *f, Texts *x, Line *l) {
 static void read_file(File *f, const uint8_t *in, size_t n) {
   size_t cap = 1;
   for (const uint8_t *p = in, *end = in + n; p < end && (p = memchr(p, '\n', end - p)); p++) cap++;
-  f->line = get(f->heap, (cap + 1) * sizeof(Line));
+  f->line = get(f->heap, cap + 1, sizeof(Line));
   f->cap = 3 * cap + NUMBERS;
-  f->number = get(f->heap, f->cap * sizeof(Number));
+  f->number = get(f->heap, f->cap, sizeof(Number));
   Texts x = { NULL, 1024 };
-  f->text = get(f->heap, x.size / 2 * sizeof(Text));
+  f->text = get(f->heap, x.size / 2, sizeof(Text));
   f->lines = f->numbers = 0; f->texts = 0;
-  x.at = get(f->heap, x.size * sizeof(*x.at));
+  x.at = get(f->heap, x.size, sizeof(*x.at));
   for (size_t i = 0; i < n;) {
     const uint8_t *nl = memchr(in + i, '\n', n - i);
     const size_t len = nl ? (size_t)(nl - in) + 1 - i : n - i;
-    if (f->numbers + NUMBERS > f->cap) { f->number = bigger(f->heap, f->number, f->cap * sizeof(Number), 2 * f->cap * sizeof(Number)); f->cap *= 2; }
+    if (f->numbers + NUMBERS > f->cap) { f->number = bigger(f->heap, f->number, f->cap, 2 * f->cap, sizeof(Number)); f->cap *= 2; }
     more_room(f, &x);
     Line *l = &f->line[f->lines];
     Text *t = &f->text[f->texts];                                      // the next free one
@@ -243,7 +243,7 @@ static void read_file(File *f, const uint8_t *in, size_t n) {
         t->last = (int32_t)f->lines;
         // fewer lines than BAKE_USES never go into the text: no memory for them
         if (t->count == BAKE_USES) {
-          t->spellings = get(f->heap, t->numbers * sizeof(Spellings));
+          t->spellings = get(f->heap, t->numbers, sizeof(Spellings));
           for (int32_t k = t->first; k != NEVER; k = f->line[k].next) count_spellings(t, &f->number[f->line[k].first]);
         }
         else if (t->count > BAKE_USES) count_spellings(t, &f->number[l->first]);
@@ -402,7 +402,7 @@ static int define_bytes(const Text *x, const Layouts *y) {
 }
 
 static Event *add_event(Plan *p, int kind, int slot, int32_t line, int32_t text) {
-  if (p->n == p->cap) { p->e = bigger(p->heap, p->e, p->n * sizeof(Event), (p->cap * 2 + 4096) * sizeof(Event)); p->cap = p->cap * 2 + 4096; }
+  if (p->n == p->cap) { p->e = bigger(p->heap, p->e, p->n, p->cap * 2 + 4096, sizeof(Event)); p->cap = p->cap * 2 + 4096; }
   Event *e = &p->e[p->n++];
   e->kind = (uint8_t)kind; e->slot = (uint8_t)slot; e->line = line; e->text = text;
   return e;
@@ -417,14 +417,14 @@ static int may_drive(const Text *x) { return x->numbers == 1 && x->letter[0] == 
 static void make_plan(Plan *p, const File *f, const Layouts *lay, const uint8_t *relative) {
   Template t[SLOTS];
   Register reg[3];
-  int8_t *slot_of = get(f->heap, f->texts + 1);
+  int8_t *slot_of = get(f->heap, f->texts + 1, 1);
   memset(slot_of, -1, f->texts + 1);
   memset(t, 0, sizeof(t));
   memset(reg, 0, sizeof(reg));
   for (int j = 0; j < SLOTS; j++) t[j].text = t[j].since = -1;
   p->n = p->nd = 0;
-  if (!p->d) p->d = get(f->heap, (f->numbers + 1) * sizeof(*p->d));
-  if (!p->v) p->v = get(f->heap, (f->numbers + 1) * sizeof(*p->v));    // the numbers themselves
+  if (!p->d) p->d = get(f->heap, f->numbers + 1, sizeof(*p->d));
+  if (!p->v) p->v = get(f->heap, f->numbers + 1, sizeof(*p->v));    // the numbers themselves
   for (int32_t k = 0; k < (int32_t)f->lines; k++) {
     const Line *l = &f->line[k];
     int slot = -1;
@@ -667,10 +667,10 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
   if (move == NO_MOVE) room += (m < OFTEN ? m : OFTEN) * kinds;
   if (room > SIZE_POOL) room = SIZE_POOL;
   while (size < 2 * room) size *= 2;
-  Pool p = { get(heap, room * sizeof(Candidate)), 0, get(heap, size * sizeof(uint32_t)), (uint32_t)size - 1 };
-  uint64_t *eff = get(heap, m * (np + 1) * sizeof(*eff)), *ks = eff + np * m;   // the widths with every predictor; the constants
-  uint32_t *count = get(heap, m * sizeof(*count));
-  uint8_t *cost = get(heap, 2 * m), *others = cost + m;
+  Pool p = { get(heap, room, sizeof(Candidate)), 0, get(heap, size, sizeof(uint32_t)), (uint32_t)size - 1 };
+  uint64_t *eff = get(heap, m * (np + 1), sizeof(*eff)), *ks = eff + np * m;   // the widths with every predictor; the constants
+  uint32_t *count = get(heap, m, sizeof(*count));
+  uint8_t *cost = get(heap, 2 * m, 1), *others = cost + m;
   const Lines l = { eff, ks, count, cost, m };
   for (size_t i = 0; i < m; i++) { count[i] = u[i].count; ks[i] = u[i].k; }
   for (int pred = 0; pred < np; pred++) {
@@ -688,7 +688,7 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
       if (ok) add_line(&p, c, numbers);
     }
   }
-  uint64_t plain = 0, *most_gain = get(heap, (p.n + 1) * sizeof(*most_gain));
+  uint64_t plain = 0, *most_gain = get(heap, p.n + 1, sizeof(*most_gain));
   for (size_t i = 0; i < m; i++) { plain += (uint64_t)u[i].bytes * 8 * u[i].count; cost[i] = (uint8_t)(u[i].bytes * 8 + SELECT); }
   Candidate taken[LAYOUTS];
   int have = 0, used = 0;                                   // used: bytes in the record
@@ -789,8 +789,8 @@ typedef struct { Widths *u; uint32_t n, *at, size; } Table;
 static void count_widths(Heap *heap, Table *t, const Widths *w) {
   if (2 * t->n >= t->size) {
     const uint32_t size = t->size ? 4 * t->size : 64;
-    t->u = bigger(heap, t->u, t->n * sizeof(Widths), size / 2 * sizeof(Widths));
-    release(t->at); t->at = get(heap, size * sizeof(*t->at)); t->size = size;
+    t->u = bigger(heap, t->u, t->n, size / 2, sizeof(Widths));
+    release(t->at); t->at = get(heap, size, sizeof(*t->at)); t->size = size;
     for (uint32_t i = 0; i < t->n; i++) { uint32_t h = HASH_WIDTHS(&t->u[i]) & (size - 1); while (t->at[h]) h = (h + 1) & (size - 1); t->at[h] = i + 1; }
   }
   uint32_t h = HASH_WIDTHS(w) & (t->size - 1);
@@ -804,12 +804,12 @@ static void count_widths(Heap *heap, Table *t, const Widths *w) {
 // the differences and values that come often, for the texts that are no moves
 static Frequent *find_frequent(const Plan *p, const File *f) {
   enum { SAMPLE = 4096 };
-  Frequent *fr = get(f->heap, (f->texts + 1) * sizeof(*fr));
-  uint32_t *first = get(f->heap, (f->texts + 1) * sizeof(*first)), *seen = get(f->heap, (f->texts + 1) * sizeof(*seen));
+  Frequent *fr = get(f->heap, f->texts + 1, sizeof(*fr));
+  uint32_t *first = get(f->heap, f->texts + 1, sizeof(*first)), *seen = get(f->heap, f->texts + 1, sizeof(*seen));
   uint32_t total = 0;
   for (int32_t i = 0; i < f->texts; i++) { first[i] = total; if (f->text[i].move == NO_MOVE && f->text[i].numbers && f->text[i].count >= 4) total += f->text[i].count < SAMPLE ? f->text[i].count : SAMPLE; }
   first[f->texts] = total;
-  uint32_t *at = get(f->heap, (total + 1) * sizeof(*at));
+  uint32_t *at = get(f->heap, total + 1, sizeof(*at));
   for (size_t i = 0; i < p->n; i++) {
     const Event *e = &p->e[i];
     if (e->kind != E_LINE) continue;
@@ -818,7 +818,7 @@ static Frequent *find_frequent(const Plan *p, const File *f) {
     const uint32_t step = (f->text[e->text].count + room - 1) / room, k = seen[e->text]++;
     if (k % step == 0 && k / step < room) at[first[e->text] + k / step] = e->at + 1;
   }
-  int32_t *v = get(f->heap, SAMPLE * sizeof(*v));
+  int32_t *v = get(f->heap, SAMPLE, sizeof(*v));
   for (int32_t i = 0; i < f->texts; i++) for (int j = 0; j < f->text[i].numbers; j++) for (int abs = 0; abs < 2; abs++) {
     uint32_t n = 0, c[FREQUENT] = {0};
     for (uint32_t k = first[i]; k < first[i + 1]; k++) if (at[k]) v[n++] = (abs ? p->v : p->d)[at[k] - 1 + j];
@@ -841,7 +841,7 @@ static Frequent *find_frequent(const Plan *p, const File *f) {
 typedef struct { Table *t; Frequent *fr; } Study;            // of each text
 
 static void study(const Plan *p, const File *f, Study *s) {
-  s->t = get(f->heap, (f->texts + 1) * sizeof(*s->t));
+  s->t = get(f->heap, f->texts + 1, sizeof(*s->t));
   s->fr = find_frequent(p, f);
   Move m; start_moves(&m);
   for (size_t i = 0; i < p->n; i++) {
@@ -879,7 +879,7 @@ static void fit_text(const File *f, const Study *s, int32_t i, Layouts *lay) {
 
 // The next line of the same text, for every line
 static void link_lines(File *f) {
-  int32_t *next = get(f->heap, (f->texts + 1) * sizeof(*next));
+  int32_t *next = get(f->heap, f->texts + 1, sizeof(*next));
   for (int32_t i = 0; i < f->texts; i++) { next[i] = NEVER; f->text[i].count = 0; }
   for (size_t i = f->lines; i--;) { Line *l = &f->line[i]; if (l->text < 0) continue; l->next = next[l->text]; next[l->text] = (int32_t)i; f->text[l->text].count++; }
   release(next);
@@ -925,7 +925,7 @@ static uint64_t e_bits(const Plan *p, const File *f, int32_t driver, int32_t slo
 // Marlin keeps the factor right without learning it again. Sets that text's move to DRIVER
 static int find_driver(Plan *p, File *f) {
   p->driver = -1; p->slope = 0;
-  int32_t *slopes = get(f->heap, (p->n + 1) * sizeof(*slopes));
+  int32_t *slopes = get(f->heap, p->n + 1, sizeof(*slopes));
   int64_t none = 0, best = 0, more;
   uint32_t below = UINT32_MAX;
   for (int tries = 0; tries < 4; tries++) {                 // the most frequent ones
@@ -1005,7 +1005,7 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
   size_t most = 2 * n + 16;                                  // texts, and a line: a byte, layout, up to 5 bytes for a number
   for (size_t i = 0; i < p->n; i++) most += p->e[i].kind == E_DEFINE ? RECORD : p->e[i].kind == E_FORMAT ? 4 : 2;
   // follow: for every definition, the slot that comes most often after it
-  uint8_t *follow = get(f->heap, p->n + 1);
+  uint8_t *follow = get(f->heap, p->n + 1, 1);
   uint8_t * const out = malloc(most + 5 * p->nd);            // for the caller: not in the heap
   if (!out) longjmp(f->heap->none_left, 1);
   {
@@ -1083,7 +1083,7 @@ static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, co
 // Is E relative? By the numbers, and not by M82 and M83: it only has to predict well, and files may say it wrong. E that often
 // goes down is relative. For each line; groups of up to 200 moves
 static uint8_t *find_relative(const File *f) {
-  uint8_t *relative = get(f->heap, f->lines + 1);
+  uint8_t *relative = get(f->heap, f->lines + 1, 1);
   int down = 0, up = 0, now = 0;
   size_t from = 0;
   int64_t last = 0;
@@ -1185,10 +1185,10 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay) {
   const size_t window = f->heap->window;
   size_t n = 0;                                          // moves
   for (size_t i = 0; i < p->n; i++) n += p->e[i].kind == E_LINE && f->text[p->e[i].text].move < DRIVER;
-  Mv *m = get(f->heap, (n + 1) * sizeof(*m));
-  int32_t *head = get(f->heap, 2 * HSIZE * sizeof(*head)), *head2 = head + HSIZE;     // of moves, + 1
-  int32_t *next = get(f->heap, 2 * (n + 1) * sizeof(*next)), *next2 = next + n + 1;
-  Step *s = get(f->heap, (n + 1) * BEAM * sizeof(*s));
+  Mv *m = get(f->heap, n + 1, sizeof(*m));
+  int32_t *head = get(f->heap, 2 * HSIZE, sizeof(*head)), *head2 = head + HSIZE;     // of moves, + 1
+  int32_t *next = get(f->heap, 2 * (n + 1), sizeof(*next)), *next2 = next + n + 1;
+  Step *s = get(f->heap, (n + 1) * BEAM, sizeof(*s));
   State before[BEAM] = {{0}};                            // of the move before, sorted: the best first
   int nb = 0;
   size_t i = 0;
@@ -1250,9 +1250,9 @@ static void choose_back(Plan *p, const File *f, const Layouts *lay) {
     i++;
   }
   // back through the states, then the events again, with the changes of D
-  uint16_t *back = get(f->heap, (n + 1) * sizeof(*back));
+  uint16_t *back = get(f->heap, n + 1, sizeof(*back));
   for (size_t i = n, at = 0; i--;) { back[i] = s[i * BEAM + at].back; at = s[i * BEAM + at].from; }
-  Event *out = get(f->heap, (p->n + n + 1) * sizeof(*out));
+  Event *out = get(f->heap, p->n + n + 1, sizeof(*out));
   size_t o = 0, at = 0; uint32_t d = 4;
   for (size_t i = 0; i < p->n; i++) {
     if (at < n && m[at].event == i) {
@@ -1276,11 +1276,11 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
   read_file(&f, in, n);
   const uint8_t *relative = find_relative(&f), *some = relative;
   g = f;
-  g.text = get(heap, (f.texts + 1) * sizeof(Text)); memcpy(g.text, f.text, f.texts * sizeof(Text));
+  g.text = get(heap, f.texts + 1, sizeof(Text)); memcpy(g.text, f.text, f.texts * sizeof(Text));
   if (f.lines > SAMPLE_LINES + SAMPLE_LINES / 4) {
     const size_t pieces = SAMPLE_LINES / SAMPLE_PIECE, step = (f.lines - SAMPLE_PIECE) / (pieces - 1);
-    uint8_t *r = get(heap, SAMPLE_LINES + 1);
-    g.line = get(heap, (SAMPLE_LINES + 1) * sizeof(Line)); g.lines = 0;
+    uint8_t *r = get(heap, SAMPLE_LINES + 1, 1);
+    g.line = get(heap, SAMPLE_LINES + 1, sizeof(Line)); g.lines = 0;
     for (size_t k = 0; k < pieces; k++) {
       memcpy(g.line + g.lines, f.line + k * step, SAMPLE_PIECE * sizeof(Line)); memcpy(r + g.lines, relative + k * step, SAMPLE_PIECE);
       g.lines += SAMPLE_PIECE;
@@ -1288,7 +1288,7 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
     some = r;
     link_lines(&g);
   }
-  Layouts *lay = get(heap, (f.texts + 1) * sizeof(*lay));
+  Layouts *lay = get(heap, f.texts + 1, sizeof(*lay));
   make_plan(&p, &g, lay, some);
   if (find_driver(&p, &g)) { make_plan(&p, &g, lay, some); f.text[p.driver].move = DRIVER; }
   q.driver = p.driver; q.slope = p.slope;
@@ -1303,6 +1303,7 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
 }
 
 uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int low_ram, size_t *size) {
+  if (n > SIZE_MAX / 9) return NULL;                         // 32 bits cannot count the bits of more
   Heap heap;
   heap.blocks.next = NULL;
   heap.window = low_ram ? PAST_LOW_RAM : PAST;

@@ -50,6 +50,7 @@ static void insert(Matcher *m, size_t i) {
 // hash chains on 2 bytes (a 2-byte copy pays off with small windows) and lazy matching
 size_t heatshrink_encode(const uint8_t *in, size_t n, unsigned W, unsigned L, uint8_t *out) {
   enum { HASH = 1 << 16 };
+  if (n > SIZE_MAX / 9) return (size_t)-1;  // 32 bits cannot count the bits of more
   Matcher m = { in, n, (size_t)1 << W, (size_t)1 << L,
                 malloc(sizeof(int32_t) * HASH), malloc(sizeof(int32_t) * (n + 1)) };
   if (!m.head || !m.prev) { free(m.head); free(m.prev); return (size_t)-1; }
