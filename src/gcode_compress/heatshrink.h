@@ -1,5 +1,5 @@
 /*
-  heatshrink - LZSS with any window (4-15 bits) and lookahead (3 to window - 1 bits), as Marlin
+  heatshrink - LZSS with any window (5-15 bits) and lookahead (3 to window - 1 bits), as Marlin
   decodes it (window 8, lookahead 4). Bits MSB first. Literal: tag 1 + 8 bits. Copy: tag 0 + window bits (offset - 1) + lookahead
   bits (length - 1). The last byte is padded with fewer bits than a token.
 
@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Encode in[0..n) into out, which must hold n * 9 / 8 + 8 bytes. Returns the output size, (size_t)-1 when
+// Encode in[0..n) into out, which must hold n + n / 8 + 8 bytes. Returns the output size, (size_t)-1 when
 // out of memory.
 size_t heatshrink_encode(const uint8_t *in, size_t n, unsigned W, unsigned L, uint8_t *out);
 

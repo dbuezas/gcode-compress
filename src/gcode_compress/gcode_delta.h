@@ -51,7 +51,7 @@
     And E is the difference to length * factor. In bytes the differences are as they are.
     All of this in 32 bits, more is cut off, also in the squares for the length (a move of 65.536 mm or more with 3 decimals gets a
     wrong one, but the same in the encoder). Length: get_length() / 2^shift; length * factor is rounded to the nearest.
-    Then, if E's difference is 8 or more less or more than length * factor: if it is 0, factor = 0; if E grows, and shift < 10,
+    Then, if E's difference is more than 8 below length * factor, or 8 or more above: if it is 0, factor = 0; if E grows, and shift < 10,
     factor = E's difference / length; and base = factor.
   A template whose one number moves the factor (";WIDTH:0.45"): this number starts at 0. Its predictor: 1: its last difference; 2: the
     same, negative. After it: factor = base + (the number - what it was when base was set) * slope / 2^16, rounded down.
