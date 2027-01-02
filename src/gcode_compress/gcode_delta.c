@@ -187,7 +187,8 @@ as_text:
 
 // A line that is too long for a template: how many bytes to skip, so that the rest is one. 0: there is no way
 static size_t read_end(const uint8_t *s, size_t len, Text *t, Number *number) {
-  for (size_t i = 1; i < len; i++) {
+  const size_t most = TEXT_SIZE + 11 * NUMBERS;              // bytes of a line that is a template
+  for (size_t i = len > most ? len - most : 1; i < len; i++) {
     if (s[i - 1] != ' ' || !read_line(s + i, len - i, t, number, 0)) continue;
     // and as much as there is room for of the word before
     size_t k = i;
@@ -318,6 +319,7 @@ static const uint8_t *read_file(File *f, const uint8_t *in, size_t n) {
   size_t cap = 1, whole = n;                                 // lines; whole: up to the last '\n'
   while (whole && in[whole - 1] != '\n') whole--;
   for (size_t i = 0; i < n; i += 64) { uint8_t c = 0; for (size_t k = i; k < i + 64 && k < n; k++) c += in[k] == '\n'; cap += c; }
+  if (cap >= INT32_MAX) longjmp(f->heap->none_left, 1);      // a line's number has 32 bits
   f->line = get(f->heap, cap + 1, sizeof(Line));
   f->cap = 3 * cap + NUMBERS;
   f->number = get(f->heap, f->cap, sizeof(Number));
@@ -1462,15 +1464,15 @@ static void find_driver(Plan *p, File *f) {
   if (driver < 0) return;
   Text *x = &f->text[driver];
   x->move = DRIVER;
-  int64_t last = 0;
+  uint64_t last = 0;                                         // more than 64 bits are cut off
   for (size_t i = 0; i < p->n; i++) {                        // its differences again, in this unit
     const Event *e = &p->e[i];
     if (e->text != driver) continue;
     if (e->kind == E_DEFINE) last = 0;
     if (e->kind != E_LINE) continue;
     const Number *n = &f->number[f->line[e->line].first];
-    const int64_t v = value(n) * power[x->decimals - n->decimals];
-    p->d[e->at] = (int32_t)(v - last); last = v;
+    const uint64_t v = (uint64_t)value(n) * (uint64_t)power[x->decimals - n->decimals];
+    p->d[e->at] = (int32_t)(uint32_t)(v - last); last = v;
   }
 }
 

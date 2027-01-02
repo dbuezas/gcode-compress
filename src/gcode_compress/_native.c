@@ -38,6 +38,7 @@ static PyObject *delta_encode(PyObject *self, PyObject *args) {
 static PyObject *delta_decode(PyObject *self, PyObject *args) {
   const uint8_t *in; Py_ssize_t n, max;
   if (!PyArg_ParseTuple(args, "y#n", &in, &n, &max)) return NULL;
+  if (max < 0) { PyErr_SetString(PyExc_ValueError, "max is negative"); return NULL; }
   uint8_t *out = malloc((size_t)max + 1);
   if (!out) return PyErr_NoMemory();
   size_t k;
@@ -73,6 +74,7 @@ static PyObject *hs_encode(PyObject *self, PyObject *args) {
 static PyObject *hs_decode(PyObject *self, PyObject *args) {
   const uint8_t *in; Py_ssize_t n, max; unsigned W, L;
   if (!PyArg_ParseTuple(args, "y#IIn", &in, &n, &W, &L, &max)) return NULL;
+  if (max < 0) { PyErr_SetString(PyExc_ValueError, "max is negative"); return NULL; }
   uint8_t *out = malloc((size_t)max + 1);
   if (!out) return PyErr_NoMemory();
   size_t k;

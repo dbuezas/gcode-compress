@@ -179,3 +179,13 @@ def test_a_set_of_layouts_without_lines(low_ram):
     lines.append(b'G1 X%.3f Y%.3f E%.5f\n' % (x / 1000, y / 1000, rng.randint(1, 900) / 1e5))
   text = b''.join(lines)
   assert _native.delta_decode(_native.delta_encode(text, low_ram), len(text)) == text
+
+
+def test_long_lines_of_short_numbers():      # they once took 100 times as long
+  text = (b'1 ' * 400 + b'\n') * 1000
+  assert _native.delta_check(_native.delta_encode(text, False), text)
+
+
+def test_a_negative_size():
+  with pytest.raises(ValueError): _native.delta_decode(b'', -1)
+  with pytest.raises(ValueError): _native.heatshrink_decode(b'', 8, 4, -1)
