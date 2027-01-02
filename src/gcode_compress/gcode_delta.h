@@ -73,3 +73,6 @@ uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int low_ram, size_t *si
 // Decode in[0..n) into out[0..cap), with the same result as Marlin. Returns the bytes written, or (size_t)-1 for bad
 // data or a full output. For checking the encoder's output.
 size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+
+// Does in[0..n) decode to text[0..size)? Without room for a copy of the text, and faster than gcode_delta_decode() and memcmp().
+int gcode_delta_check(const uint8_t *in, size_t n, const uint8_t *text, size_t size);

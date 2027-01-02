@@ -154,6 +154,28 @@ def test_format():
 def test_check_fails_on_a_bad_encoder(monkeypatch):
   class Broken:
     delta_encode = staticmethod(lambda *a: _native.delta_encode(*a)[:-1])
-    delta_decode = staticmethod(_native.delta_decode)
+    delta_check = staticmethod(_native.delta_check)
   monkeypatch.setattr(gcode_compress, '_codec', Broken)
   with pytest.raises(CheckFailed): compress(TEXT)
+
+
+# a template just below the longest one, and "E0.5" beside "E.5": the 0 that goes into its text made it too long
+@pytest.mark.parametrize('low_ram', [False, True])
+@pytest.mark.parametrize('start, comment', [
+  (b'G1 X4.402 Y18.651 I1.735 J1.643 ', b'abcdefghijklm'),
+  (b'G1 X4.402 Y18.651 F1200 ', b'abcdefghijklmnopqrstuvwxyza'),
+])
+def test_zero_before_the_point_in_the_longest_template(start, comment, low_ram):
+  text = (start + b'E.33433 ;' + comment + b'\n' + start + b'E0.85406 ;' + comment + b'\n') * 4
+  assert _native.delta_decode(_native.delta_encode(text, low_ram), len(text)) == text
+
+
+# small moves only: some of the sets of layouts for the moves get no line
+@pytest.mark.parametrize('low_ram', [False, True])
+def test_a_set_of_layouts_without_lines(low_ram):
+  rng, x, y, lines = random.Random(1), 0, 0, []
+  for _ in range(4000):
+    x += rng.choice((-1, 1)); y += rng.choice((-1, 1))
+    lines.append(b'G1 X%.3f Y%.3f E%.5f\n' % (x / 1000, y / 1000, rng.randint(1, 900) / 1e5))
+  text = b''.join(lines)
+  assert _native.delta_decode(_native.delta_encode(text, low_ram), len(text)) == text
