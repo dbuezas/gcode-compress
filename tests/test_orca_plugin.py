@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from gcode_compress import compress
+from gcode_compress import __version__, compress
 from test_roundtrip import TEXT
 
 PLUGIN = pathlib.Path(__file__).parent.parent / 'orca' / 'gcode-compress.py'
@@ -38,6 +38,7 @@ def run(tmp_path, monkeypatch):
     status, message = capability.execute(types.SimpleNamespace(step=1, host=host, gcode_path=str(f)))
     return status, message, f.read_bytes()
   run.defaults = plugin.GcodeCompress().get_default_config()
+  run.plugin = plugin
   return run
 
 
@@ -61,3 +62,20 @@ def test_bad_options_send_nothing(run, config):
 
 def test_stays_plain(run):
   assert run(host='File')[::2] == ('skipped', TEXT)
+
+
+def test_the_plugin_asks_for_exactly_this_package():  # with less, an update of the plugin keeps the old package
+  text = PLUGIN.read_text(encoding='utf-8')
+  assert f'# version = "{__version__}"\n' in text
+  assert f'# dependencies = ["gcode-compress=={__version__}"]\n' in text
+
+
+@pytest.mark.parametrize('running, notices', [(__version__, 0), ('0.0', 1)])
+def test_asks_for_a_restart_after_an_update(run, monkeypatch, running, notices):
+  shown = []
+  ui = types.SimpleNamespace(push_notification=lambda level, text: shown.append(text),
+                             NotificationLevel=types.SimpleNamespace(WarningNotificationLevel=1))
+  monkeypatch.setattr(run.plugin.orca, 'host', types.SimpleNamespace(ui=ui), raising=False)
+  monkeypatch.setattr(run.plugin.gcode_compress, '__version__', running)
+  run.plugin.GcodeCompress().on_load()
+  assert len(shown) == notices

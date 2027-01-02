@@ -27,7 +27,7 @@ This needs a C compiler. Install again after every change in the C code. GitHub 
 Every version has a [release on GitHub](https://github.com/dbuezas/gcode-compress/releases), not only a tag. A version on PyPI can never be replaced, only followed by a new one.
 
 1. Merge what goes in, and wait until the checks of `main` pass.
-2. Set the new version in `src/gcode_compress/__init__.py` and in `orca/gcode-compress.py`. In the plugin, raise the version in `dependencies` too: OrcaSlicer keeps an old package as long as it is new enough for the plugin.
+2. Set the new version in `src/gcode_compress/__init__.py`, and in `orca/gcode-compress.py` twice: its own, and the exact version of the package in `dependencies`. OrcaSlicer keeps an installed package as long as the plugin accepts it, so only the exact version makes an update of the plugin also update the package. A test checks that all three are the same.
 3. Commit it as "Release X.Y.Z" and push it with its tag:
    ```
    git commit -am "Release X.Y.Z"
@@ -37,4 +37,4 @@ Every version has a [release on GitHub](https://github.com/dbuezas/gcode-compres
 4. GitHub builds and tests the packages on every system. Only if all pass, it publishes them on PyPI, without a password ([trusted publishing](https://docs.pypi.org/trusted-publishers/), environment `pypi`).
 5. When the version is on [PyPI](https://pypi.org/project/gcode-compress/), install it from there, and compress a file with it.
 6. Create the release on GitHub: `gh release create vX.Y.Z --verify-tag --title X.Y.Z --notes "..."`. Say in a few sentences what changes for users, and not how the code changed.
-7. Update the plugin in OrcaSlicer, restart it, and look up the version of the installed package.
+7. Update the plugin in OrcaSlicer as the README says, and look up the version of the installed package.

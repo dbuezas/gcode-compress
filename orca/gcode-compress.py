@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["gcode-compress>=0.6"]
+# dependencies = ["gcode-compress==0.6.2"]
 # [tool.orcaslicer.plugin]
 # name = "gcode-compress"
 # description = "Compress G-code uploads for Marlin's binary file transfer (G-code delta): Benchy 3.6 MB -> 0.34 MB"
@@ -26,6 +26,12 @@ class GcodeCompress(orca.slicing.SlicingPipelineCapabilityBase):
 
   def get_default_config(self):
     return dict(DEFAULTS)
+
+  def on_load(self):  # after an update the app keeps running the old package until it restarts
+    with open(__file__, encoding='utf-8') as f: wanted = f'"gcode-compress=={gcode_compress.__version__}"' in f.read()
+    if not wanted:
+      orca.host.ui.push_notification(orca.host.ui.NotificationLevel.WarningNotificationLevel,
+                                     'gcode-compress is updated. Restart OrcaSlicer to use the new version.')
 
   def execute(self, ctx):
     if ctx.step != orca.slicing.Step.psGCodePostProcess or ctx.host in ('', 'File'):
