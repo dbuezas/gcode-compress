@@ -3,59 +3,66 @@
   (Marlin/src/libs/gcode_delta.h), and gets the original file back byte for byte: a line is only encoded
   when it prints back exactly as it was.
 
-  A line with numbers is a template (the line with each number taken out) and its numbers. G-code repeats a few
-  templates ("G1 X# Y# E#", ";WIDTH:#", "G1 F#"), and each number is close to the same number in the line before. The
-  differences go into bit fields: each template has up to 7 layouts, with the widths that suit its lines best. A
-  slicer's E grows with the length of the move, so Marlin works out E from X and Y, and only what is left is sent.
+  The hard work is here, not in Marlin. This side knows the whole file: it picks the templates, the entries of each one (the
+  widths of the differences, together with the line that comes next), the older moves, and where in Marlin's memory all of it
+  goes. It drops the template that is needed again last. It can get better without a new Marlin.
 
-  A move is often like one a little earlier: a wall next to another one, the same line in the layer below. So Marlin keeps
-  the last 2048 moves, and the data says which one comes close. Such moves are parallel, but often not as long as each
-  other: what the longer axis is off says how much the other one is, so only a small rest is left of that one.
+  A line with numbers is a template (the line with each number taken out) and the differences of its numbers. X, Y and E of all
+  moves are the same three numbers for all templates. Marlin works out E from the length of the move, and a move is often like an
+  older one, so only what is left of them is in the data.
 
-  The hard work is here, not in Marlin. This side knows the whole file: it picks the layouts, the old moves, which templates
-  Marlin keeps, and where in its memory. It drops the one that is needed again last.
+  The decoder has a memory of words, and the data writes what it wants there: the templates, which numbers they have, and which
+  widths their differences. So all of that can change without a new decoder. Nothing in this memory can make the decoder read or
+  write outside: it is not checked when it comes in, only bounded where it is used.
 
-  The data starts with 0xE7: the lines are a stream of bits, the lowest first in each byte. Then records. The first byte of
-  each, and the count of lines, are 8 bits of the stream; what else a record has starts at the next whole byte, and ends at one.
-    0x00-0xDF, lines     1 to 6 lines (bits 5-7: 0 to 5), or as many as the next 8 bits say (6; 0: 256), from the template in slot
-                         (bits 0-4) on. After a line comes one of the template that this one names as its follower
-    0xE0, slot, place, follower, text; and with numbers: formats, constants, move, layouts, constants
-                         a new template for a slot (bits 0-4), at place * 4 in the 1088 bytes that Marlin has for
-                         them. What was there, or in this slot, is gone.
-                         slot, bits 5-7: how many layouts. follower (bits 0-4), bit 5: a move, or with one number: it moves
-                         the factor; bit 6: with constants; bit 7: place + 256.
-                         text: the line up to and including '\n', each number replaced by a 0x01 byte. At most 48 bytes and 6
-                         numbers; the other bytes + 12 for each number: at most 88; the whole record: at most 64.
-                         constants: how many, 1 to 13; and at the end each of them, 4 bytes, the lowest first, signed: twice
-                         its value, + 1 if it is not a difference but what the number becomes. Not for a move.
-                         move: number X (Y comes next) + 8 * number E, 7: no E (a travel, an arc). Or 4 bytes: slope.
-                         A layout: (5 * numbers + 9) / 8 bytes, the lowest first: bits 0-1 predictor; then 5 bits for each
-                         number: 15 to 31: 32 - its width; 14: always 0; 1 to 13: that constant
-    0xE1, slot + 32 * k, format   number k (from 0) of a template gets another format
-    0xE1, 0xE0, n        the first two of E's ten digits become n: for a jump that is too big for a difference
-    0xE8-0xEF, n         the older move is now the move (bits 0-2) * 256 + n + 1 back
-                         (data made for little RAM: never more than 4 back)
-    0xE2, n, n bytes     text as it is, up to 60 bytes
-    0xFF                 nothing: the rest of this byte is not used. The end is filled up with ones
-  Format: bits 0-3 digits before the '.' (1-10; the others of the 10 are the decimals); bit 4 "trim": no zeros at the end of the
-  decimals, and no '.' without decimals (170.340 -> "170.34", 2.000 -> "2"), not with 10 digits before the '.'; bit 5 "no leading
-  zero": ".5" for 0.5; bit 6: it starts at 0 in every line (relative E); bit 7: a number of this template, else X, Y or E of all
-  moves, by the letter before it. 0xE1 does not change bit 7.
-  Line: the difference of each number to its last value, in units of its last decimal (for a number below 0: of its size).
-    With layouts: 3 bits which one, then the signed differences in its widths. A layout that is not there: bytes follow (at any
-    bit), as without layouts: 7 bits each, the lowest first, bit 7: more; less half of what so many bits can hold.
-  In a layout of a move X and Y are as they are, or with a predictor (not 0) what is left after an older move (x, y): the one 4 back,
-    or what 0xE8 says; of its numbers the low 16 bits are kept, signed. What is left of its longer axis comes first (X, if they are
-    the same): r. The other one goes along in the same direction: it is predicted as y + r * y / x, rounded to 0 (x: the longer one;
-    r * y in 32 bits, signed; x = 0: y).
-    And E is the difference to length * factor. In bytes the differences are as they are.
-    All of this in 32 bits, more is cut off, also in the squares for the length (a move of 65.536 mm or more with 3 decimals gets a
-    wrong one, but the same in the encoder). Length: get_length() / 2^shift; length * factor is rounded to the nearest.
-    Then, if E's difference is more than 8 below length * factor, or 8 or more above: if it is 0, factor = 0; if E grows, and shift < 10,
-    factor = E's difference / length; and base = factor.
-  A template whose one number moves the factor (";WIDTH:0.45"): this number starts at 0. Its predictor: 1: its last difference; 2: the
-    same, negative. After it: factor = base + (the number - what it was when base was set) * slope / 2^16, rounded down.
-  At the start all numbers, the moves and the factor are 0.
+  The data: the byte 0xE8 (another one: another format). Then a stream of bits, the lowest first in each byte; nothing starts at a
+  whole byte. The decoder is always in a slot (0 to 31), at first in 0. The next bits are the code of an entry of its template, and
+  the entry says all of the line: the widths of the differences, which follow, and the slot of the next line.
+
+  Memory: 476 words of 32 bits (352 in data made for little RAM), all 0 at the start.
+    1: W, a number that moves the factor (";WIDTH:0.45")     2: its slope     3: the last difference of W
+    4-19: 16 bits for each slot: the word where its template has its head. Slot 0 stays empty: word 0 is always 0
+    from 20 on: constants, then templates and numbers, as the encoder likes it
+  Template: its entries, (5 * numbers + 14) / 8 bytes each, the last one first, up to the head; the head; the text before the
+    first number, up to a whole word; then for each number a word, and the text after it, up to a whole word.
+  Head: 0: no template
+    bit 0      a move
+    bits 1-5   in a move: 1-2: which of its numbers is X (Y comes next); 3-5: which one is E, 7: none
+               else: where its constants are: at word 20 + 4 * this
+    bit 6      no move, and its one number is W
+    bits 7-9   how many numbers, at most 5
+    bits 10-15 bytes of text before the first one
+    bits 16-31 up to 4 groups of entries, 4 bits each: bits 0-2: e, it has 2^e entries; bit 3: it is the last one
+  Code of an entry: a 1 for each group before its own, a 0 (not in the last group), then e bits: which one of the group. At least
+    1 bit, and at most 31 entries.
+  Entry: bits 0-4: the slot of the next line; bits 5-6: predictor; then 5 bits for each number, the first one lowest:
+    15 to 31   a signed difference of 32 - this many bits follows
+    3 to 14    the difference is constant 0 to 11 of its template
+    2          it follows in bytes: 7 bits each, the lowest first, bit 7: more; less half of what so many bits can hold; at most 5
+    1          it is 0
+  Predictor 3: no line. Go to the slot of bits 0-4. But if that is this slot, or if this slot has no template (and so no code):
+    0, slot                 5 bits: go to this slot
+    1, 0, n                 11 bits: the older move is from now on n + 1 back. Not more than the decoder keeps: 1872, or 4 in data
+                            for little RAM. Others are bad data, and free for a later format
+    1, 1, 0 (2 bits)        the end
+    1, 1, 1 (2 bits), at, n, n bytes     11 and 5 bits: they go into the memory, from byte `at` on
+    1, 1, 2 or 3 (2 bits), n, text       5 bits; n characters of 7 (2) or 8 bits (3)
+  Number: bits 0-3: bytes of text after it
+    bits 4-6   8 - its decimals - the fewest digits before the '.'
+    bits 7-8   the fewest digits before the '.' (0: ".5")
+    bit 12     no zeros at the end of the decimals, and no '.' without decimals (170.340 -> "170.34", 2.000 -> "2")
+    bit 13     0: it is X, Y or E of all moves: 0 to 2 in bits 16-17     1: it is the word of the memory in bits 16-24
+    bit 14     and that word is not used: it starts at 0 in every line (relative E)
+  Difference: in units of the last decimal. For a word of the memory: if bit 31 is not as bit 30, it is no difference, but with bit
+    31 the other way the new value.
+  Move: X and Y are as they are, or with predictor 1 what is left after the older move (x, y), the one 4 back or what the data
+    said; of its numbers the low 16 bits are kept, signed. What is left of its longer axis comes first (X, if they are the same): r.
+    The other one goes along in the same direction: it is predicted as y + r * y / x, rounded to 0 (x: the longer one; x = 0: y).
+    E is what is left after length * factor, rounded to the nearest. The length is get_length() / 2^shift, and
+    factor = base + (W - W then) * slope / 2^16, rounded down. If E was more than 8 below that, or 8 or more above it:
+    base = E / length if E > 0 and shift < 10; 0 if E = 0; else factor. And "W then" is W now.
+  W: as it is, or with predictor 1: what is left after the last difference of W, negative; 2: after the last difference.
+  All of this in 32 bits, more is cut off, also in the squares for the length: the encoder does the same.
 
   This code is free software; you can redistribute it and/or
   modify it under the terms of the GNU Lesser General Public
@@ -75,4 +82,5 @@ uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int low_ram, size_t *si
 size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
 
 // Does in[0..n) decode to text[0..size)? Without room for a copy of the text, and faster than gcode_delta_decode() and memcmp().
-int gcode_delta_check(const uint8_t *in, size_t n, const uint8_t *text, size_t size);
+// low_ram: in a Marlin that keeps only 4 moves.
+int gcode_delta_check(const uint8_t *in, size_t n, const uint8_t *text, size_t size, int low_ram);

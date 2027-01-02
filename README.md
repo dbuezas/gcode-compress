@@ -7,8 +7,8 @@ G-code, byte for byte.
 | 3DBenchy                       | size    |      |
 |--------------------------------|---------|------|
 | uncompressed G-code            | 3627 KB |      |
-| **G-code delta (default)**     | 335 KB  | 11x  |
-| G-code delta, `--low-ram`      | 408 KB  | 9x   |
+| **G-code delta (default)**     | 295 KB  | 12x  |
+| G-code delta, `--low-ram`      | 375 KB  | 10x  |
 | `--compressor=heatshrink`      | 1723 KB | 2.1x |
 
 It takes a fraction of a second. Before it writes anything, it decodes the data the way Marlin does and
@@ -90,7 +90,7 @@ it cannot run there.
 ```
 --compressor=delta|heatshrink   delta: G-code delta, the default
                                 heatshrink (window 8, lookahead 4): for a Marlin without G-code delta
---low-ram                       for a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM (1.5 KB of RAM, not 9.6).
+--low-ram                       for a Marlin with BINARY_FILE_TRANSFER_GCODE_DELTA_LOW_RAM (1.9 KB of RAM, not 9.6).
                                 Every Marlin with G-code delta can take these files, but they are bigger.
                                 Not with --compressor=heatshrink, which always needs little RAM
 ```
@@ -103,10 +103,14 @@ the data as it is.
 
 - G-code delta ([gcode_delta.h](https://github.com/dbuezas/gcode-compress/blob/main/src/gcode_compress/gcode_delta.h)): each line becomes a template (the line
   without its numbers) and the differences of its numbers, in as few bits as they need. Marlin works out E from the
-  length of the move, so only what is left of it is sent. A move that is like one of the last 2048 (the wall next to it, the
+  length of the move, so only what is left of it is sent. A move that is like one of the last 1872 (the wall next to it, the
   layer below) is sent as the difference to that one. Such moves are parallel, so a different length is only sent once,
   not for X and for Y.
-  With `--low-ram` only the last 4 moves count, and the rest of the format is the same.
+  Marlin has a small memory that the data itself fills: with the templates, and for each one a table of what a line can be (how
+  many bits each number has, and which template comes next). A few bits choose one of them. So the compressor can get
+  better, and its files still work with the same Marlin.
+  With `--low-ram` only the last 4 moves count, and there is room for fewer templates. The rest is the same.
+  The first byte is the version of the format: Marlin refuses data that it does not know.
 - Heatshrink ([heatshrink.h](https://github.com/dbuezas/gcode-compress/blob/main/src/gcode_compress/heatshrink.h)): LZSS.
 
 ## In Python
