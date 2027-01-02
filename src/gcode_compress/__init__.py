@@ -36,9 +36,9 @@ def compress(text, compressor='delta', low_ram=False):
   # then decode it the way Marlin does
   if compressor == 'delta':
     data = _codec.delta_encode(text, bool(low_ram))
-    back = _codec.delta_decode(data, len(text))
+    same = _codec.delta_check(data, text)
   else:
     data = _codec.heatshrink_encode(text, WINDOW, LOOKAHEAD)
-    back = _codec.heatshrink_decode(data, WINDOW, LOOKAHEAD, len(text))
-  if back != text: raise CheckFailed('the decoded file differs from the original')
+    same = _codec.heatshrink_decode(data, WINDOW, LOOKAHEAD, len(text)) == text
+  if not same: raise CheckFailed('the decoded file differs from the original')
   return MAGIC + (b'N\0\0\1' if compressor == 'delta' else bytes([ord('H'), WINDOW, LOOKAHEAD, 0])) + data

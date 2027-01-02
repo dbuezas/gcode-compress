@@ -9,6 +9,7 @@
 
 #define MOST_CONSTS 13
 enum { BACK = 0xE8, START = 0xE7, NOTHING = 0xFF, NEW_TEMPLATE = 0xE0, NEW_FORMAT = 0xE1, TEXT = 0xE2 };  // records
+enum { OWN = 3 };
 enum { TRIM = 0x10, NO_ZERO = 0x20, SHARED = 0x40, FRESH = 0x80 };                          // format bits, here; format_byte() is what is sent
 #define SLOTS 32
 #define NUMBERS 6          // the most numbers in a template
@@ -16,11 +17,13 @@ enum { TRIM = 0x10, NO_ZERO = 0x20, SHARED = 0x40, FRESH = 0x80 };              
 #define RECORD 64          // the longest record, without TEXT
 #define LONGEST 88         // the most bytes of a line that Marlin has room for
 #define DIGITS 10          // the most digits in a number
+#define LOOK_AHEAD 160     // more than TEXT_SIZE + NUMBERS numbers
 #define HOLE 0x01          // a number's place in a template
 #define PLACES 272         // Marlin's memory for templates, in 4 bytes
 #define RECENT 16          // A trimmed format keeps the most decimals of this many lines
 #define SELECT 3           // bits: which layout
 #define LAYOUTS 7
+#define SETS 4             // the most sets of layouts for the most frequent move, each in a slot of its own
 #define CELLS 24           // the most widths of a template: they take room from the others
 #define WIDEST 17          // the most bits in a field
 #define NONE 7             // no number
@@ -41,8 +44,26 @@ static int bits_of(uint32_t v) {                                // 1 + the highe
 #endif
 }
 
+static inline int first_byte(uint64_t v) {                      // the lowest byte with its high bit; the others are 0 or 0x80 too; v > 0
+#ifdef _MSC_VER
+  unsigned long k; if (_BitScanForward(&k, (uint32_t)v)) return (int)k >> 3;
+  _BitScanForward(&k, (uint32_t)(v >> 32)); return 4 + ((int)k >> 3);
+#else
+  return __builtin_ctzll(v) >> 3;
+#endif
+}
+
+// 8 bytes, the lowest first
+static inline uint64_t load_8(const uint8_t *p) {
+  return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40 | (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
+}
+static inline void store_8(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); p[4] = (uint8_t)(v >> 32); p[5] = (uint8_t)(v >> 40); p[6] = (uint8_t)(v >> 48); p[7] = (uint8_t)(v >> 56);
+}
+
 // ---- memory: when there is none left, everything is freed, and gcode_delta_encode() returns NULL
 
+#define HIGH 0x8080808080808080ull
 typedef struct Block { struct Block *next, *before; } Block;    // in front of what get() gives
 typedef struct { jmp_buf none_left; Block blocks; size_t window; } Heap;   // window: how many moves back it may look
 
@@ -69,66 +90,125 @@ static void *bigger(Heap *h, void *p, size_t old, size_t n, size_t size) {
 
 // ---- the lines: their templates and numbers
 
-typedef struct { int64_t v; uint8_t decimals, flags; } Number;   // 170.34: 17034, 2
+static const int64_t power[10] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000 };
+
+typedef struct { uint32_t low; int16_t high; uint8_t decimals, flags; } Number;     // 170.34: 17034 (48 bits), 2
+static inline int64_t value(const Number *n) { return n->high * 4294967296ll + n->low; }
 enum { NEGATIVE = 1, WHOLE_0 = 2, NO_WHOLE = 4, LAST_0 = 8 };     // "-", "0.5", ".5", "1.50"
-typedef struct { int32_t text, next; uint32_t first; uint16_t len; uint8_t no_template; } Line;    // which text, -1: none; the next line with it; its numbers
+typedef struct { int32_t text, next; uint32_t first; uint16_t len, skip; uint8_t no_template; } Line;    // which text, -1: none; the next line with it; its numbers
 // a number that is one of a few spellings, again and again, becomes part of its template's text
 #define BAKE_MOST 16       // the most spellings
+#define BAKE_TEXT 192      // the most bytes of text for all its spellings: each is a template, and Marlin has room for about 1000
 #define BAKE_USES 16       // lines per spelling, at least, on average
 typedef struct { uint64_t key[BAKE_MOST + 1]; uint8_t n; } Spellings;  // n > BAKE_MOST: too many
 typedef struct {
   uint32_t hash, count; int32_t last;
   uint8_t decimals;                                             // the most of its first number
-  uint8_t text[TEXT_SIZE], len, numbers, letter[NUMBERS], move; // move: number X, number E << 3; Y is behind X
+  uint8_t text[TEXT_SIZE + 8], len, numbers, letter[NUMBERS], move; // move: number X, number E << 3; Y is behind X
+  uint8_t reg[NUMBERS];                                         // X, Y, E of all moves: 0 to 2, or OWN: a number of this template
   uint8_t bake;                                                 // a bit for each number that goes into the text
   Spellings *spellings;                                         // of each number; from line BAKE_USES on
   int32_t first;                                                // its first line
+  int32_t follower[2];                                          // the texts that came after it last, the last one first
+  uint8_t odd;                                                  // read_line() may find other numbers in a line that looks like it: "E.5", "G12.5", "--5"
+  uint8_t piece[NUMBERS + 1];                                   // how long the text is before, between and behind the numbers
 } Text;
 typedef struct { Line *line; size_t lines; Number *number; size_t numbers, cap; Text *text; int32_t texts; Heap *heap; } File;
 
 static int is_digit(uint8_t c) { return (uint8_t)(c - '0') < 10; }
 
-// The line s[0..len), with its '\n'. Returns 0 when it can only go as text.
-static int read_line(const uint8_t *s, size_t len, Text *t, Number *number) {
+// The digits of a number are no surprise to the processor if they are not looked at one by one. 8 bytes: 0x80 in each that is no digit
+static inline uint64_t no_digits(uint64_t w) { w ^= 0x3030303030303030ull; return ((w + 0x7676767676767676ull) | w) & HIGH; }      // (right up to the first one)
+static inline uint32_t to_number(uint64_t w, int n) {             // the first n < 8 digits
+  w = (w & 0x0F0F0F0F0F0F0F0Full) << 8 << (56 - 8 * n);
+  w = (w * 10 + (w >> 8)) & 0x00FF00FF00FF00FFull;
+  w = (w * 100 + (w >> 16)) & 0x0000FFFF0000FFFFull;
+  return (uint32_t)(w * 10000 + (w >> 32));
+}
+
+// The number at s: its length, or 0: there is none that Marlin prints again like this (too long, "007", "-0")
+static inline size_t read_number(const uint8_t *s, Number *n) {
+  const int minus = s[0] == '-'; s += minus;
+  const uint64_t w = load_8(s), no = no_digits(w), next = no & (no - 1);       // next: the second one
+  int whole = no ? first_byte(no) : 0, decimals = 0;
+  int64_t v = 0;
+  if (no && (s[whole] != '.' || next)) {                     // all of it is in w: as one number, without the '.'
+    if (s[whole] == '.') decimals = first_byte(next) - whole - 1;
+    const uint64_t below = (1ull << 8 * whole) - 1;
+    v = to_number((w & below) | (w >> 8 & ~below), whole + decimals);
+  }
+  else {
+    for (whole = 0; is_digit(s[whole]) && whole <= DIGITS; whole++) v = v * 10 + (s[whole] - '0');
+    if (s[whole] == '.') for (; is_digit(s[whole + 1 + decimals]) && whole + decimals <= DIGITS; decimals++) v = v * 10 + (s[whole + 1 + decimals] - '0');
+  }
+  const int digits = whole + decimals, size = digits + (decimals > 0);
+  if (!digits || digits > DIGITS || decimals > 9 || (whole > 1 && s[0] == '0') || (minus && !v)) return 0;
+  const int first_0 = s[0] == '0', last_0 = s[size - 1] == '0';
+  if (minus) v = -v;
+  *n = (Number){ (uint32_t)v, (int16_t)(v >> 32), (uint8_t)decimals, (uint8_t)(!whole * NO_WHOLE | ((whole == 1) & first_0) * WHOLE_0 | ((decimals > 0) & last_0) * LAST_0) };
+  return (size_t)(minus + size);
+}
+
+// The line at s, with its '\n' (there is one), not longer than n. Returns its length, 0: it can only go as text
+// fixed: so many numbers, the first ones, go into the text. More and more of them, until Marlin has room for the others
+static size_t read_line(const uint8_t *s, size_t n, Text *t, Number *number, int fixed) {
   size_t i = 0;
+  int left = fixed;
   t->len = t->numbers = 0;
-  if (s[len - 1] != '\n') return 0;
   const int numbered = s[0] == 'N';  // a line number, N1234, is a number, not text
   if (s[0] >= 'A' && s[0] <= 'Z' && !numbered)  // "G1", "M104": part of the template
     do { if (t->len == TEXT_SIZE) goto as_text; t->text[t->len++] = s[i++]; } while (is_digit(s[i]));
-  while (i < len) {
+  do {
     if (t->len == TEXT_SIZE || s[i] == HOLE) goto as_text;
     // after a line number, the digits of a G or M word are text, as in the first word
     if (numbered && is_digit(s[i]) && t->len && (t->text[t->len - 1] == 'G' || t->text[t->len - 1] == 'M') && (t->len == 1 || t->text[t->len - 2] == ' ')) {
       do { if (t->len == TEXT_SIZE) goto as_text; t->text[t->len++] = s[i++]; } while (is_digit(s[i]));
       continue;
     }
-    size_t k = i + (s[i] == '-');
+    const size_t k = i + (s[i] == '-');
     if (!is_digit(s[k]) && !(s[k] == '.' && is_digit(s[k + 1]))) { t->text[t->len++] = s[i++]; continue; }
-    if (t->numbers == NUMBERS) goto as_text;
-    const size_t whole = k;
-    int64_t v = 0;
-    while (is_digit(s[k]) && k - whole <= DIGITS) v = v * 10 + (s[k++] - '0');
-    const size_t whole_digits = k - whole;
-    size_t decimals = 0;
-    if (s[k] == '.' && is_digit(s[k + 1]))
-      for (k++; is_digit(s[k]) && whole_digits + decimals <= DIGITS; decimals++) v = v * 10 + (s[k++] - '0');
-    // too long, "007" or "-0"
-    if (whole_digits + decimals > DIGITS || decimals > 9 || (whole_digits > 1 && s[whole] == '0') || (!v && s[i] == '-')) goto as_text;
-    t->letter[t->numbers] = t->len ? t->text[t->len - 1] : 0;
-    Number *n = &number[t->numbers++];
-    n->v = s[i] == '-' ? -v : v;
-    n->decimals = (uint8_t)decimals;
-    n->flags = (whole_digits ? 0 : NO_WHOLE) | (whole_digits == 1 && s[whole] == '0' ? WHOLE_0 : 0) | (decimals && s[k - 1] == '0' ? LAST_0 : 0);
+    if (t->numbers == NUMBERS) return read_line(s, n, t, number, fixed + 1);
+    const size_t size = read_number(s + i, &number[t->numbers]);
+    if (!size || (left && t->len + size > TEXT_SIZE)) goto as_text;
+    if (left) { memcpy(t->text + t->len, s + i, size); t->len += (uint8_t)size; i += size; left--; continue; }
+    t->letter[t->numbers++] = t->len ? t->text[t->len - 1] : 0;
     t->text[t->len++] = HOLE;
-    i = k;
-  }
-  if (t->numbers && t->len + 11 * t->numbers <= LONGEST) return 1;
+    i += size;
+  } while (!i || s[i - 1] != '\n');
+  if (t->len + 11 * t->numbers > LONGEST) return read_line(s, n, t, number, fixed + 1);
+  if (t->numbers) return i;
 as_text:
   t->numbers = 0;
-  if (len > TEXT_SIZE || memchr(s, HOLE, len)) return 0;
-  memcpy(t->text, s, t->len = (uint8_t)len);
-  return 1;
+  i = (size_t)((const uint8_t*)memchr(s, '\n', n) - s) + 1;
+  if (i > TEXT_SIZE || memchr(s, HOLE, i)) return 0;
+  memcpy(t->text, s, t->len = (uint8_t)i);
+  return i;
+}
+
+// A line that is too long for a template: how many bytes to skip, so that the rest is one. 0: there is no way
+static size_t read_end(const uint8_t *s, size_t len, Text *t, Number *number) {
+  const size_t most = TEXT_SIZE + 11 * NUMBERS;              // bytes of a line that is a template
+  for (size_t i = len > most ? len - most : 1; i < len; i++) {
+    if (s[i - 1] != ' ' || !read_line(s + i, len - i, t, number, 0)) continue;
+    // and as much as there is room for of the word before
+    size_t k = i;
+    for (int room = t->len; room < TEXT_SIZE && room + 11 * t->numbers < LONGEST && k > 1 && !is_digit(s[k - 1]) && s[k - 1] != '.' && s[k - 1] != '-'; room++) k--;
+    return read_line(s + k, len - k, t, number, 0) ? k : read_line(s + i, len - i, t, number, 0) ? i : 0;
+  }
+  return 0;
+}
+// The same if the line is like the text t, and much faster: most are. 0: it is not
+static inline size_t read_like(const Text *t, const uint8_t *s, Number *number) {
+  const uint8_t *from = s, *x = t->text;
+  for (int j = 0;; j++) {
+    const int len = t->piece[j];
+    if (len <= 8 ? len && (load_8(s) ^ load_8(x)) << (64 - 8 * len) : memcmp(s, x, len)) return 0;
+    s += len; x += len + 1;
+    if (j == t->numbers) return (size_t)(s - from);
+    const size_t size = read_number(s, &number[j]);
+    if (!size) return 0;
+    s += size;
+  }
 }
 
 static uint8_t find_move(const Text *t) {
@@ -162,13 +242,22 @@ static int32_t find_text(File *f, Texts *x) {
     const Text *o = &f->text[x->at[at] - 1];
     if (o->hash == h && o->len == t->len && !memcmp(o->text, t->text, t->len)) return x->at[at] - 1;
   }
-  t->hash = h; t->count = 0; t->decimals = 0; t->move = find_move(t); t->bake = 0; t->spellings = NULL;
+  t->hash = h; t->count = 0; t->decimals = 0; t->move = find_move(t); t->bake = 0; t->spellings = NULL; t->follower[0] = t->follower[1] = -1;
+  t->odd = t->len > 1 && t->text[1] == HOLE && t->text[0] != 'N';
+  for (int j = 0; j < t->numbers; j++) {
+    const uint8_t c = t->letter[j];
+    t->odd |= c == '-' || c == '.' || c == 'G' || c == 'M' || is_digit(c);
+    t->reg[j] = t->text[0] == 'G' && (c == 'X' || c == 'Y' || c == 'E') && !memchr(t->letter, c, j) ? c == 'X' ? 0 : c == 'Y' ? 1 : 2 : OWN;
+  }
+  memset(t->piece, 0, sizeof(t->piece));
+  for (int j = 0, k = 0; j < t->len; j++) if (t->text[j] != HOLE) t->piece[k]++;
+  else { if (j && t->text[j - 1] != t->letter[k]) t->reg[k] = OWN; k++; }                     // "E0.5" with the 0 in the text: not the E of all moves
   x->at[at] = ++f->texts;
   return f->texts - 1;
 }
 
 // all that is in a number's spelling
-static uint64_t spelling(const Number *n) { return (uint64_t)n->v << 16 | n->decimals << 8 | n->flags; }
+static uint64_t spelling(const Number *n) { return (uint64_t)value(n) << 16 | n->decimals << 8 | n->flags; }
 static void count_spellings(Text *t, const Number *n) {
   for (int j = 0; j < t->numbers; j++) {
     Spellings *s = &t->spellings[j];
@@ -180,17 +269,17 @@ static void count_spellings(Text *t, const Number *n) {
 }
 static int spell(const Number *n, uint8_t *to) {
   uint8_t d[24]; int k = 0, len = 0;
-  for (int64_t v = n->v < 0 ? -n->v : n->v; v; v /= 10) d[k++] = '0' + v % 10;
+  for (int64_t v = llabs(value(n)); v; v /= 10) d[k++] = '0' + v % 10;
   while (k < n->decimals) d[k++] = '0';
-  if (n->v < 0) to[len++] = '-';
+  if (value(n) < 0) to[len++] = '-';
   if (k == n->decimals && !(n->flags & NO_WHOLE)) to[len++] = '0';
   while (k > n->decimals) to[len++] = d[--k];
   if (n->decimals) { to[len++] = '.'; while (k) to[len++] = d[--k]; }
   return len;
 }
 
-// put the chosen numbers of this line into its template's text
-static void bake(File *f, Texts *x, Line *l) {
+// put the chosen numbers of this line into its template's text; zero: and the 0 of its E ("E0.5")
+static void bake(File *f, Texts *x, Line *l, int zero) {
   more_room(f, x);
   const Text *o = &f->text[l->text];
   Text *t = &f->text[f->texts];
@@ -201,12 +290,17 @@ static void bake(File *f, Texts *x, Line *l) {
     d[0] = o->text[i];
     if (d[0] == HOLE) {
       if (o->bake >> h & 1) size = spell(&n[h], d);
-      else { t->letter[numbers] = o->letter[h]; keep[numbers++] = n[h]; }
+      else {
+        t->letter[numbers] = o->letter[h]; keep[numbers] = n[h];
+        if (zero && h == o->move >> 3) { if (len == TEXT_SIZE) return; t->text[len++] = '0'; keep[numbers].flags ^= WHOLE_0 | NO_WHOLE; }
+        numbers++;
+      }
       h++;
     }
     if (len + size > TEXT_SIZE) return;                        // too long: this line stays as it is
     memcpy(t->text + len, d, size); len += size;
   }
+  if (len + 11 * numbers > LONGEST) return;                    // the 0 may be one byte too many
   t->len = (uint8_t)len; t->numbers = (uint8_t)numbers;
   memcpy(n, keep, numbers * sizeof(*n));
   l->text = find_text(f, x);
@@ -220,9 +314,12 @@ static void link_lines(File *f) {
   release(next);
 }
 
-static void read_file(File *f, const uint8_t *in, size_t n) {
-  size_t cap = 1;
-  for (const uint8_t *p = in, *end = in + n; p < end && (p = memchr(p, '\n', end - p)); p++) cap++;
+static uint8_t *find_relative(const File *f);
+static const uint8_t *read_file(File *f, const uint8_t *in, size_t n) {
+  size_t cap = 1, whole = n;                                 // lines; whole: up to the last '\n'
+  while (whole && in[whole - 1] != '\n') whole--;
+  for (size_t i = 0; i < n; i += 64) { uint8_t c = 0; for (size_t k = i; k < i + 64 && k < n; k++) c += in[k] == '\n'; cap += c; }
+  if (cap >= INT32_MAX) longjmp(f->heap->none_left, 1);      // a line's number has 32 bits
   f->line = get(f->heap, cap + 1, sizeof(Line));
   f->cap = 3 * cap + NUMBERS;
   f->number = get(f->heap, f->cap, sizeof(Number));
@@ -230,17 +327,30 @@ static void read_file(File *f, const uint8_t *in, size_t n) {
   f->text = get(f->heap, x.size / 2, sizeof(Text));
   f->lines = f->numbers = 0; f->texts = 0;
   x.at = get(f->heap, x.size, sizeof(*x.at));
+  // what reads a line may look at LOOK_AHEAD bytes from its start. So the last ones are read from a copy, with zeros behind them
+  uint8_t end[2 * LOOK_AHEAD + 1] = {0};
+  const size_t from = n > LOOK_AHEAD ? n - LOOK_AHEAD : 0;
+  memcpy(end, in + from, n - from);
+  int32_t last = -1;                                                   // the text of the line before
   for (size_t i = 0; i < n;) {
-    const uint8_t *nl = memchr(in + i, '\n', n - i);
-    const size_t len = nl ? (size_t)(nl - in) + 1 - i : n - i;
+    const uint8_t *s = i < from ? in + i : end + (i - from);
     if (f->numbers + NUMBERS > f->cap) { f->number = bigger(f->heap, f->number, f->cap, 2 * f->cap, sizeof(Number)); f->cap *= 2; }
     more_room(f, &x);
     Line *l = &f->line[f->lines];
     Text *t = &f->text[f->texts];                                      // the next free one
     l->text = -1; l->next = NEVER; l->first = (uint32_t)f->numbers;
+    int32_t *guess = last >= 0 ? f->text[last].follower : NULL;
+    size_t len = 0;
+    for (int k = 0; k < 2 && guess && !len; k++) if (guess[k] >= 0 && (len = read_like(&f->text[guess[k]], s, f->number + f->numbers))) l->text = guess[k];
+    if (!len && i < whole && (len = read_line(s, n - i, t, f->number + f->numbers, 0))) l->text = find_text(f, &x);
+    if (!len) {
+      const uint8_t *nl = memchr(in + i, '\n', n - i); len = nl ? (size_t)(nl - in) + 1 - i : n - i;
+      if (len > TEXT_SIZE && len < 1000 && i + len < from && (l->skip = (uint16_t)read_end(s, len, t, f->number + f->numbers))) l->text = find_text(f, &x);
+    }
     l->len = (uint16_t)(len < 1000 ? len : 1000);
-    if (read_line(in + i, len, t, f->number + f->numbers)) {
-      l->text = find_text(f, &x);
+    if (guess && guess[0] != l->text && l->text >= 0 && !l->skip && !f->text[l->text].odd) { guess[1] = guess[0]; guess[0] = l->text; }
+    last = l->text;
+    if (last >= 0) {
       t = &f->text[l->text];
       f->numbers += t->numbers;
       t->count++;
@@ -267,40 +377,51 @@ static void read_file(File *f, const uint8_t *in, size_t n) {
       if (t->text[0] == 'G' && (t->letter[j] == 'X' || t->letter[j] == 'Y')) continue;
       // in a template with an X (the moves) only a number that never changes: more variants of it break the runs
       if (s->n > 1 && memchr(t->letter, 'X', t->numbers)) continue;
-      if (s->n <= BAKE_MOST && t->count >= (uint32_t)s->n * BAKE_USES) t->bake |= 1 << j;
+      if (s->n <= BAKE_MOST && (s->n == 1 || s->n * t->len <= BAKE_TEXT) && t->count >= (uint32_t)s->n * BAKE_USES) t->bake |= 1 << j;
     }
     release(t->spellings); t->spellings = NULL;
   }
+  const uint8_t *relative = find_relative(f);
+  int dot = 0;
   for (size_t i = 0; i < f->lines; i++) {
     Line *l = &f->line[i];
     if (l->text < 0) continue;
-    if (f->text[l->text].bake) bake(f, &x, l);
+    // "E0.5" in a file with "E.5" too: the 0 becomes text, or the format changes again and again
+    int zero = 0;
+    if (relative[i] && has_e(f->text[l->text].move)) {
+      const Number *e = &f->number[l->first + (f->text[l->text].move >> 3)];
+      dot |= e->flags & NO_WHOLE;
+      zero = dot && e->flags & WHOLE_0 && e->decimals && value(e) > 0;
+    }
+    if (f->text[l->text].bake || zero) bake(f, &x, l, zero);
     Text *t = &f->text[l->text];
     if (t->numbers && f->number[l->first].decimals > t->decimals) t->decimals = f->number[l->first].decimals;
   }
   release(x.at);
   link_lines(f);
+  return relative;
 }
 
 // ---- formats
 
 // Does Marlin print n in this format as it was written?
-static int fits(const Number *n, uint8_t format, int64_t *v) {
+static inline int fits(const Number *n, uint8_t format, int64_t *v) {
   const int decimals = format & 0x0F;
   if (n->decimals > decimals) return 0;
   if (format & TRIM ? n->flags & LAST_0 : n->decimals != decimals) return 0;
   if (n->flags & NO_WHOLE ? !(format & NO_ZERO) : n->flags & WHOLE_0 && n->decimals && format & NO_ZERO) return 0;
   if (!(format & TRIM) && !decimals && format & NO_ZERO) return 0;
-  int64_t x = n->v;
-  for (int k = decimals - n->decimals; k > 0 && x <= MOST && x >= -MOST; k--) x *= 10;
-  *v = x;
-  return x <= MOST && x >= -MOST;
+  const int more = decimals - n->decimals;
+  const int64_t x = value(n), most = power[DIGITS - 1 - more] * 10 - 1;      // MOST without its last digits
+  if (x > most || x < -most) return 0;
+  *v = x * power[more];
+  return 1;
 }
 
 // The number and format for n: the format it has if that prints the same, else a new one. want: the most decimals of
 // this number in the last RECENT lines, this one included. A trimmed format with more goes down to want: one "X10.12345"
 // must not make every later X difference 100 times bigger. scale: the decimals its shared number has now, or -1.
-static int choose(const Number *n, uint8_t now, int scale, uint8_t want, int64_t *v, uint8_t *format) {
+static inline int choose(const Number *n, uint8_t now, int scale, uint8_t want, int64_t *v, uint8_t *format) {
   const uint8_t zero = n->flags & NO_WHOLE ? NO_ZERO : n->flags & WHOLE_0 && n->decimals ? 0 : now & NO_ZERO;
   if (scale >= 0 && want <= scale && now & TRIM) {
     *format = (now & 0xF0) | (uint8_t)scale;
@@ -321,35 +442,43 @@ typedef struct { uint8_t n, pred[LAYOUTS], w[LAYOUTS][NUMBERS], bits[LAYOUTS], n
 
 static int layout_size(int numbers) { return (5 * numbers + 9) / 8; }  // in its definition
 
-static int width_of(int64_t v) {  // of a signed field: 0 to WIDEST, 31: too big
-  const uint32_t u = (uint32_t)(v ^ v >> 63);
-  if (v >= 1 << (WIDEST - 1) || v < -(1 << (WIDEST - 1))) return 31;
-  return v ? u ? 1 + bits_of(u) : 1 : 0;
+static inline int width_of(int32_t v) {  // of a signed field: 0 to WIDEST, 31: too big
+  const int w = bits_of((uint32_t)(v ^ v >> 31) << 1 | 1) - !v;
+  return w > WIDEST ? 31 : w;
 }
-static int value_size(int64_t v) {
-  int k = 1;
-  for (int64_t half = 64; v < -half || v >= half; half <<= 7) k++;
-  return k;
-}
+static inline int value_size(int32_t v) { return (bits_of((uint32_t)(v ^ v >> 31) | 1) + 7) / 7; }    // in bytes, 7 bits each
 
 // ---- what the lines become, before the records are written
 
-enum { E_LINE, E_DEFINE, E_FORMAT, E_TEXT, E_TOP, E_BACK };           // E_TOP: the first two digits of E
+enum { E_LINE, E_DEFINE, E_FORMAT, E_TEXT };
 typedef struct {
-  uint8_t kind, slot, k, format[NUMBERS]; uint16_t place;
-  int32_t line;         // or, for E_LINE
-  uint32_t at;          // where its differences are
+  uint8_t kind, slot; uint16_t k;                     // k: for E_LINE, not 0: the older move is from now on this many moves back
   int32_t text;
+  union {
+    struct { int32_t line; uint32_t at; };              // at: for E_LINE, where its differences are
+    struct { uint8_t format[NUMBERS]; uint16_t place; };   // for E_DEFINE and E_FORMAT
+  };
 } Event;
-typedef struct { Event *e; size_t n, cap; int32_t *d, *v; size_t nd; Heap *heap; int32_t slope; } Plan;
+typedef struct { Event *e; size_t n, cap; int32_t *d, *v; size_t nd; Heap *heap; int32_t slope, varied; int sets; } Plan;   // varied: the template that is in several slots, in the last `sets` ones
+
+// A number of a template, or X, Y, E of all moves: what it is now. seen: the decimals as written in its last lines, 4 bits each, the newest
+// lowest; most: the most of them, for `left` more lines
+typedef struct { int64_t v; uint64_t seen; uint8_t scale, most, left; } Register;
+static inline void saw(Register *r, uint8_t decimals) {
+  r->seen = r->seen << 4 | decimals;
+  if (decimals >= r->most) { r->most = decimals; r->left = RECENT - 1; }
+  else if (!--r->left) {
+    r->most = 0;
+    for (int k = RECENT - 2; k >= 0; k--) { const uint8_t d = r->seen >> 4 * k & 15; if (d >= r->most) { r->most = d; r->left = (uint8_t)(RECENT - 1 - k); } }
+  }
+}
 
 typedef struct {
   int32_t text;                           // -1: this slot is free
   int from, to;                           // its place in Marlin's memory, in 4 bytes
   int32_t next;                           // the line that needs it again
-  int64_t last[NUMBERS];
+  Register own[NUMBERS];
   uint8_t format[NUMBERS];
-  uint8_t decimals[NUMBERS][RECENT - 1];  // the decimals as written in its last lines, newest first
   int cost;                               // of its definition, in bytes
   int32_t since, gain;                    // the line that defined it, -1: none; the bytes it saved up to now
 } Template;
@@ -363,7 +492,8 @@ static int room(const Text *t, int layouts, const uint8_t *format) {
 }
 
 // What a template is worth: the cost to define it again, by how soon that is
-static double worth(const Template *t, int32_t now) { return t->text < 0 || t->next == NEVER ? 0 : (double)t->cost / (t->next - now + 1); }
+#define KEEP INT32_MAX      // Template.cost: it always stays
+static double worth(const Template *t, int32_t now) { return t->cost == KEEP ? 1e20 : t->text < 0 || t->next == NEVER ? 0 : (double)t->cost / (t->next - now + 1); }
 
 // A place and a slot for a new template: free ones, or those that are worth the least. Returns the slot, or -1 when the
 // others are worth more than what the new one saves in its next line
@@ -404,17 +534,36 @@ static int define_bytes(const Text *x, const Layouts *y) {
   return 6 + x->len + x->numbers + y->n * layout_size(x->numbers) + 4 * y->nc;
 }
 
-static Event *add_event(Plan *p, int kind, int slot, int32_t line, int32_t text) {
+static inline Event *add_event(Plan *p, int kind, int slot, int32_t line, int32_t text) {
   if (p->n == p->cap) { p->e = bigger(p->heap, p->e, p->n, p->cap * 2 + 4096, sizeof(Event)); p->cap = p->cap * 2 + 4096; }
   Event *e = &p->e[p->n++];
-  e->kind = (uint8_t)kind; e->slot = (uint8_t)slot; e->line = line; e->text = text;
+  e->kind = (uint8_t)kind; e->slot = (uint8_t)slot; e->k = 0; e->line = line; e->at = 0; e->text = text;
   return e;
 }
 
-typedef struct { int64_t v; uint8_t decimals[RECENT - 1], scale; } Register;  // X, Y, E of all moves
-static int register_of(uint8_t letter) { return letter == 'X' ? 0 : letter == 'Y' ? 1 : 2; }
-
 static int may_drive(const Text *x) { return x->numbers == 1 && x->letter[0] == ':' && x->text[0] == ';' && x->len <= 32; }
+
+// The usual line: its template is there, and all its numbers go in the formats that they have. Puts the differences in d, and the numbers in
+// v if they are not of a move. Returns 0, and nothing has changed, if make_plan() has to look at it
+static inline int usual_line(Template *t, Register *reg, const Text *x, const Number *n, int relative, int32_t *d, int32_t *v) {
+  Register *r[NUMBERS];
+  int64_t now[NUMBERS];
+  if (x->move == DRIVER) return 0;
+  for (int j = 0; j < x->numbers; j++) {
+    const uint8_t format = t->format[j];
+    const int shared = x->reg[j] != OWN, digits = format & 0x0F;
+    const int fresh = relative && x->letter[j] == 'E' && (x->move != NO_MOVE || shared);
+    r[j] = shared ? &reg[x->reg[j]] : &t->own[j];
+    const int most = r[j]->most > n[j].decimals ? r[j]->most : n[j].decimals;
+    if (!(format & TRIM) || most != digits || r[j]->scale != digits || !(format & FRESH) != !fresh || !fits(&n[j], format, &now[j])) return 0;
+    const int64_t old = r[j]->v;
+    if (llabs(now[j]) > BIGGEST / 2 || llabs(old) > BIGGEST / 2) return 0;
+    d[j] = (int32_t)(old < 0 ? old - now[j] : now[j] - old);
+    if (x->move == NO_MOVE) v[j] = now[j] < 1 << 30 && now[j] > -(1 << 30) ? (int32_t)now[j] : INT32_MIN;
+  }
+  for (int j = 0; j < x->numbers; j++) { r[j]->v = t->format[j] & FRESH ? 0 : now[j]; saw(r[j], n[j].decimals); }
+  return 1;
+}
 
 // Which lines go in which slot, and the differences. relative: for each line, whether E starts at 0
 static void make_plan(Plan *p, const File *f, const Layouts *lay, const uint8_t *relative) {
@@ -426,8 +575,11 @@ static void make_plan(Plan *p, const File *f, const Layouts *lay, const uint8_t 
   memset(reg, 0, sizeof(reg));
   for (int j = 0; j < SLOTS; j++) t[j].text = t[j].since = -1;
   p->n = p->nd = 0;
-  if (!p->d) p->d = get(f->heap, f->numbers + 1, sizeof(*p->d));
-  if (!p->v) p->v = get(f->heap, f->numbers + 1, sizeof(*p->v));    // the numbers themselves
+  const int first = SLOTS - p->sets, size = p->sets ? 1 + LAYOUTS + f->text[p->varied].numbers + (f->text[p->varied].len - f->text[p->varied].numbers + 3) / 4 : 0;
+  for (int j = first; j < SLOTS; j++) { t[j].text = f->texts; t[j].from = PLACES - (SLOTS - j) * size; t[j].to = t[j].from + size; t[j].cost = KEEP; }
+  if (!p->e) p->e = get(f->heap, p->cap = f->lines + f->lines / 8 + 4096, sizeof(Event));   // one for each line, and some
+  if (!p->d) p->d = get(f->heap, f->numbers + NUMBERS, sizeof(*p->d));
+  if (!p->v) p->v = get(f->heap, f->numbers + NUMBERS, sizeof(*p->v));    // the numbers themselves, not of moves
   for (int32_t k = 0; k < (int32_t)f->lines; k++) {
     const Line *l = &f->line[k];
     int slot = -1;
@@ -438,17 +590,16 @@ static void make_plan(Plan *p, const File *f, const Layouts *lay, const uint8_t 
       if (slot >= 0 && t[slot].text != l->text) slot = -1;
       const int known = slot >= 0;
       if (!known && (l->next == NEVER || l->no_template)) { add_event(p, E_TEXT, 0, k, 0); continue; }
+      if (known && usual_line(&t[slot], reg, x, n, relative[k], p->d + p->nd, p->v + p->nd)) { t[slot].next = l->next; goto add; }
       int64_t v[NUMBERS];
       uint8_t format[NUMBERS];
       int ok = 1;
       for (int j = 0; j < x->numbers && ok; j++) {
-        const uint8_t c = x->letter[j];
-        const int shared = x->text[0] == 'G' && (c == 'X' || c == 'Y' || c == 'E') && !memchr(x->letter, c, j);
-        const int fresh = c == 'E' && (x->move != NO_MOVE || shared) && relative[k];  // retractions too
-        Register *r = &reg[register_of(c)];
-        const uint8_t *before = shared ? r->decimals : known ? t[slot].decimals[j] : NULL;
+        const int shared = x->reg[j] != OWN;
+        const int fresh = relative[k] && x->letter[j] == 'E' && (x->move != NO_MOVE || shared);  // retractions too
+        const Register *r = shared ? &reg[x->reg[j]] : known ? &t[slot].own[j] : NULL;
         uint8_t want = n[j].decimals, now = known ? t[slot].format[j] : shared ? r->scale | TRIM : 0;
-        if (before) for (int i = 0; i < RECENT - 1; i++) if (before[i] > want) want = before[i];
+        if (r && r->most > want) want = r->most;
         if (x->move == DRIVER) want = x->decimals;           // always the same unit
         ok = choose(&n[j], now & (0x0F | TRIM | NO_ZERO), shared ? r->scale : -1, want, &v[j], &format[j]);
         format[j] |= (shared ? SHARED : 0) | (fresh ? FRESH : 0);
@@ -456,49 +607,49 @@ static void make_plan(Plan *p, const File *f, const Layouts *lay, const uint8_t 
       int place = 0;
       if (ok && !known) {
         const Layouts *y = x->numbers ? &lay[l->text] : NULL;
-        slot = make_room(t, room(x, y ? y->n + y->nc : 0, format), k, l->next, l->len, &place);
+        const int sets = l->text == p->varied ? p->sets : 0;
+        if (sets) { slot = first; place = t[first].from; }
+        else slot = make_room(t, room(x, y ? y->n + y->nc : 0, format), k, l->next, l->len - l->skip, &place);
         if (slot >= 0) {
           Template *u = &t[slot];
           for (int j = 0; j < SLOTS; j++) if (t[j].text < 0 || j == slot) judge(&t[j], f, k);
-          u->since = k; u->cost = define_bytes(x, y); u->gain = -u->cost;
+          u->since = k; u->cost = define_bytes(x, y); u->gain = -u->cost; if (sets) u->cost = KEEP;
           u->text = l->text; slot_of[l->text] = (int8_t)slot;
-          memset(u->decimals, 0, sizeof(u->decimals));
-          memset(u->last, 0, sizeof(u->last));
+          memset(u->own, 0, sizeof(u->own));
           memcpy(u->format, format, NUMBERS);
-          Event *e = add_event(p, E_DEFINE, slot, k, l->text);
-          e->place = (uint16_t)place;
-          memcpy(e->format, format, NUMBERS);
+          for (int j = 0; j < (sets ? sets : 1); j++) {
+            Event *e = add_event(p, E_DEFINE, slot + j, k, sets ? f->texts + j : l->text);
+            e->place = (uint16_t)(place + j * size);
+            memcpy(e->format, format, NUMBERS);
+          }
         }
       }
       if (slot >= 0) t[slot].next = l->next;
       if (!ok) slot = -1;
-      int64_t *last[NUMBERS], d;
-      int top = -1;
+      Register *r[NUMBERS];
+      int64_t d;
       for (int j = 0; j < x->numbers && slot >= 0; j++) {
-        last[j] = format[j] & SHARED ? &reg[register_of(x->letter[j])].v : &t[slot].last[j];
-        int64_t old = *last[j];
-        if (format[j] & SHARED && register_of(x->letter[j]) == 2 && old >= 0 && v[j] >= 0 && (v[j] - old > BIGGEST || old - v[j] > BIGGEST)) {
-          top = (int)(v[j] / TOP_UNIT);
-          old = top * TOP_UNIT + old % TOP_UNIT;
+        r[j] = x->reg[j] != OWN ? &reg[x->reg[j]] : &t[slot].own[j];
+        int64_t old = r[j]->v;
+        if (x->reg[j] == 2 && old >= 0 && v[j] >= 0 && (v[j] - old > BIGGEST || old - v[j] > BIGGEST)) {
+          old = v[j] / TOP_UNIT * TOP_UNIT + old % TOP_UNIT;
         }
         d = old < 0 ? old - v[j] : v[j] - old;               // more digits, or fewer: Marlin keeps the sign apart
         if (d > BIGGEST || d < -BIGGEST) slot = -1;
-        else { p->d[p->nd + j] = (int32_t)d; p->v[p->nd + j] = v[j] < 1 << 30 && v[j] > -(1 << 30) ? (int32_t)v[j] : INT32_MIN; }
+        p->d[p->nd + j] = (int32_t)d;
+        if (x->move == NO_MOVE) p->v[p->nd + j] = v[j] < 1 << 30 && v[j] > -(1 << 30) ? (int32_t)v[j] : INT32_MIN;
       }
       if (slot >= 0) {
         for (int j = 0; j < x->numbers; j++) {
-          Register *r = format[j] & SHARED ? &reg[register_of(x->letter[j])] : NULL;
-          uint8_t *decimals = r ? r->decimals : t[slot].decimals[j];
           if (format[j] != t[slot].format[j]) { Event *e = add_event(p, E_FORMAT, slot, k, l->text); e->k = (uint8_t)j; e->format[0] = t[slot].format[j] = format[j]; }
-          *last[j] = format[j] & FRESH ? 0 : v[j];
-          if (r) r->scale = format[j] & 0x0F;
-          memmove(decimals + 1, decimals, RECENT - 2);
-          decimals[0] = n[j].decimals;
+          r[j]->v = format[j] & FRESH ? 0 : v[j];
+          r[j]->scale = format[j] & 0x0F;
+          saw(r[j], n[j].decimals);
         }
-        if (top >= 0) add_event(p, E_TOP, slot, k, l->text)->k = (uint8_t)top;
+      add:
         add_event(p, E_LINE, slot, k, l->text)->at = (uint32_t)p->nd;
         if (t[slot].gain < 1000) {
-          t[slot].gain += l->len;
+          t[slot].gain += l->len - l->skip;
           for (int j = 0; j < x->numbers; j++) t[slot].gain -= value_size(p->d[p->nd + j]);
         }
         p->nd += x->numbers;
@@ -552,16 +703,18 @@ static inline void along(int32_t x, int32_t y, int32_t a, int32_t b, int32_t *fi
 
 static void start_moves(Move *m) { memset(m, 0, sizeof(*m)); m->back = 4; }
 
-static inline void look(const Move *m, const int32_t *d, uint8_t move, Look *k) {
-  memset(k, 0, sizeof(*k));
-  if (move == NO_MOVE) return;
-  if (move == DRIVER) { k->x[1] = minus(d[0], m->step); k->x[2] = plus(d[0], m->step); return; }
+static inline void look(const Move *m, const int32_t *d, uint8_t move, Look *k) {      // without the predictors
+  if (move >= DRIVER) return;
   k->dx = d[move & 7]; k->dy = d[(move & 7) + 1];
-  const int16_t *old = m->past[(m->past_at - m->back) % PAST];
-  along(k->dx, k->dy, old[0], old[1], &k->x[1], &k->y[1]);
   if (!has_e(move)) return;
   k->l = get_length(k->dx, k->dy, &k->shift);
   k->e = (int32_t)(((k->l * m->factor >> k->shift) + 2048) >> 12);
+}
+static inline void look_back(const Move *m, const int32_t *d, uint8_t move, Look *k) {
+  if (move == NO_MOVE) return;
+  if (move == DRIVER) { k->x[1] = minus(d[0], m->step); k->x[2] = plus(d[0], m->step); k->y[1] = k->y[2] = 0; return; }
+  const int16_t *old = m->past[(m->past_at - m->back) % PAST];
+  along(k->dx, k->dy, old[0], old[1], &k->x[1], &k->y[1]);
 }
 static inline void go_on(Move *m, const Look *k, const int32_t *d, uint8_t move) {
   if (move == NO_MOVE) return;
@@ -580,10 +733,9 @@ static inline void go_on(Move *m, const Look *k, const int32_t *d, uint8_t move)
 }
 static void defined(Move *m, uint8_t move, int32_t slope) { if (move == DRIVER) { m->drive = m->step = 0; m->slope = slope; } }
 
-// One line for fit(): the width of every number, 8 bits each; then with E predicted, and X and Y with each predictor
+// One line for fit(): the width of every number, 8 bits each, with each predictor; E is always predicted
 // k: for every number 4 bits: which of its frequent differences this is, and 4 bits: which of its frequent values (0: none)
-typedef struct { uint64_t w, k; uint8_t bytes, e, x[2], y[2], none[2]; uint32_t count; } Widths;
-#define HIGH 0x8080808080808080ull
+typedef struct { uint64_t w[PREDICTORS], k; uint32_t bytes, count; } Widths;
 static int in_layout(uint64_t w, uint64_t layout) { return (((layout | HIGH) - w) & HIGH) == HIGH; }
 static uint64_t put_width(uint64_t w, int j, uint64_t v) { return (w & ~(0xFFull << 8 * j)) | v << 8 * j; }
 
@@ -593,17 +745,9 @@ typedef struct { int32_t v[NUMBERS][2][FREQUENT]; uint8_t n[NUMBERS][2]; } Frequ
 
 // For a move: none, or an older move. For a driver: none, its last difference, or that one negative
 static int predictors(uint8_t move) { return move == NO_MOVE ? 1 : move == DRIVER ? 3 : 2; }
-static uint64_t with(const Widths *u, int pred, int move) {
-  uint64_t w = u->w;
-  if (has_e(move)) w = put_width(w, move >> 3, u->e);
-  if (pred && move == DRIVER) return put_width(w, 0, u->x[pred - 1]);
-  if (pred) { w = put_width(w, move & 7, u->x[pred - 1]); w = put_width(w, (move & 7) + 1, u->y[pred - 1]); }
-  return w;
-}
-
 static int by_count(const void *a, const void *b) {
   const Widths *x = a, *y = b;
-  return x->count != y->count ? (x->count > y->count ? -1 : 1) : memcmp(x, y, 24);
+  return x->count != y->count ? (x->count > y->count ? -1 : 1) : memcmp(x, y, offsetof(Widths, count));
 }
 
 #define FREE_FIELD 0x7F                                       // in Candidate.w: a constant
@@ -613,6 +757,7 @@ static int by_count(const void *a, const void *b) {
 #define OFTEN 60           // and with constants, of so many
 #define AGAIN 3
 #define SIZE_POOL 8192
+#define PRICE 200          // a place in Marlin's memory is worth a bit for so many lines of the sample: for lines that are no moves, they took most of it
 typedef struct { Candidate *c; size_t n; uint32_t *hash, mask; } Pool;      // mask: the size of the hash table - 1
 static void add_candidate(Pool *p, Candidate c, int numbers) {  // once
   uint32_t h = (uint32_t)(((c.w ^ c.k * 0x9E3779B97F4A7C15ull ^ c.mask * 77 ^ c.pred) * 0xC2B2AE3D27D4EB4Full) >> 40) & p->mask;
@@ -627,9 +772,18 @@ static void add_line(Pool *p, Candidate c, int numbers) {
   add_candidate(p, c, numbers);
 }
 
-typedef struct { const uint64_t *w, *k; const uint32_t *count; const uint8_t *cost; size_t m; } Lines;
+typedef struct { const uint64_t *w[PREDICTORS]; const uint32_t *w4[PREDICTORS]; const uint64_t *k; const uint32_t *count; const uint8_t *cost; size_t m; } Lines;
+// Most templates have up to 4 numbers. w4: the widths of these in 32 bits, or NULL: twice as many at once
+static inline int takes(uint32_t layout, uint32_t w) { return !(~((layout | (uint32_t)HIGH) - w) & (uint32_t)HIGH); }
 static uint64_t gain_of(const Lines *l, const Candidate *c) {
-  const uint64_t *w = l->w + c->pred * l->m, layout = c->w | HIGH, k = c->k, mask = c->mask;
+  if (l->w4[0] && !c->mask) {
+    const uint32_t *w = l->w4[c->pred], *count = l->count, layout = (uint32_t)c->w, bits = c->bits;
+    const uint8_t *cost = l->cost;
+    uint32_t s = 0;                                          // enough for a sample
+    for (size_t i = 0; i < l->m; i++) { const uint32_t save = cost[i] > bits ? cost[i] - bits : 0; s += (takes(layout, w[i]) ? save : 0) * count[i]; }
+    return s;
+  }
+  const uint64_t *w = l->w[c->pred], layout = c->w | HIGH, k = c->k, mask = c->mask;
   const int bits = c->bits;
   uint64_t s = 0;
   if (mask) for (size_t i = 0; i < l->m; i++) { const int save = l->cost[i] - bits; s += save > 0 && ((layout - w[i]) & HIGH) == HIGH && !((l->k[i] ^ k) & mask) ? (uint64_t)save * l->count[i] : 0; }
@@ -637,7 +791,13 @@ static uint64_t gain_of(const Lines *l, const Candidate *c) {
   return s;
 }
 static void take(const Lines *l, const Candidate *c, uint8_t *cost) {
-  const uint64_t *w = l->w + c->pred * l->m;
+  if (l->w4[0] && !c->mask) {
+    const uint32_t *w = l->w4[c->pred], layout = (uint32_t)c->w;
+    const uint8_t bits = c->bits;
+    for (size_t i = 0; i < l->m; i++) cost[i] = takes(layout, w[i]) && bits < cost[i] ? bits : cost[i];
+    return;
+  }
+  const uint64_t *w = l->w[c->pred];
   for (size_t i = 0; i < l->m; i++) if (c->bits < cost[i] && in_layout(w[i], c->w) && !((l->k[i] ^ c->k) & c->mask)) cost[i] = c->bits;
 }
 
@@ -653,11 +813,13 @@ static int const_of(Layouts *y, const Frequent *q, const Candidate *c, int j, in
   return y->nc++;
 }
 
-// The best layouts for the lines u, sorted by count. spare: the bytes that the record has for them and their constants
-static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spare, const Frequent *fr, Layouts *best) {
-  if (m > TOP) {                                             // of the rare rest only some, counted more often
-    const size_t some = TOP / 2;
-    const uint32_t step = (uint32_t)((m - some) / (TOP - some) + 1);
+// The best layouts for the lines u, sorted by count, and how many are allowed. spare: the bytes that the record has for them and their constants.
+// top: how many different lines count; with less than TOP no other widths are tried. price: the bits that a place in Marlin's
+// memory is worth, for a layout or a constant
+static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spare, int allowed, size_t top, int64_t price, const Frequent *fr, Layouts *best) {
+  if (m > top) {                                             // of the rare rest only some, counted more often
+    const size_t some = top / 2;
+    const uint32_t step = (uint32_t)((m - some) / (top - some) + 1);
     size_t to = some;
     for (size_t i = some + step / 2; i < m; i += step) { u[to] = u[i]; u[to++].count *= step; }
     m = to;
@@ -670,13 +832,14 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
   if (room > SIZE_POOL) room = SIZE_POOL;
   while (size < 2 * room) size *= 2;
   Pool p = { get(heap, room, sizeof(Candidate)), 0, get(heap, size, sizeof(uint32_t)), (uint32_t)size - 1 };
-  uint64_t *eff = get(heap, m * (np + 1), sizeof(*eff)), *ks = eff + np * m;   // the widths with every predictor; the constants
-  uint32_t *count = get(heap, m, sizeof(*count));
-  uint8_t *cost = get(heap, 2 * m, 1), *others = cost + m;
-  const Lines l = { eff, ks, count, cost, m };
+  uint64_t *eff = get(heap, m * (PREDICTORS + 3), sizeof(*eff)), *ks = eff + PREDICTORS * m, *near_w = ks + m, *near_k = near_w + m;   // the widths with every predictor; the constants
+  uint32_t *count = get(heap, 2 * m, sizeof(*count)), *near_count = count + m;
+  uint8_t *cost = get(heap, 3 * m, 1), *others = cost + m, *near_cost = others + m;
+  uint32_t *w4 = get(heap, 4 * m, sizeof(*w4)), *near_w4 = w4 + 3 * m;
+  const Lines l = { { eff, eff + m, eff + 2 * m }, { numbers > 4 ? NULL : w4, w4 + m, w4 + 2 * m }, ks, count, cost, m };
   for (size_t i = 0; i < m; i++) { count[i] = u[i].count; ks[i] = u[i].k; }
   for (int pred = 0; pred < np; pred++) {
-    for (size_t i = 0; i < m; i++) eff[pred * m + i] = with(&u[i], pred, move);
+    for (size_t i = 0; i < m; i++) w4[pred * m + i] = (uint32_t)(eff[pred * m + i] = u[i].w[pred]);
     for (size_t i = 0, from = p.n; i < m && p.n < from + EACH; i++) add_line(&p, (Candidate){ .w = eff[pred * m + i], .pred = (uint8_t)pred }, numbers);
   }
   if (move == NO_MOVE) for (size_t i = 0; i < m && i < OFTEN && p.n < SIZE_POOL - 1000; i++) {   // the constants of the most frequent lines
@@ -695,7 +858,7 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
   Candidate taken[LAYOUTS];
   int have = 0, used = 0;                                   // used: bytes in the record
   for (size_t c = 0; c < p.n; c++) most_gain[c] = gain_of(&l, &p.c[c]);
-  for (; have < LAYOUTS && (have + 1) * numbers <= CELLS && used + layout_size(numbers) <= spare; have++) {   // always the one that saves the most, with those before
+  for (; have < allowed && used + layout_size(numbers) <= spare; have++) {   // always the one that saves the most, with those before
     int64_t most = 0; size_t pick = 0; int pick_bytes = 0;
     // gains only get smaller: look at one again only if what it saved before is more than the best one now
     for (size_t c = 0; c < p.n; c++) {
@@ -705,7 +868,7 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
       Layouts y = *best; int bytes = layout_size(numbers);
       if (p.c[c].mask) for (int j = 0; j < numbers; j++) if (p.c[c].mask >> 8 * j & 0xFF) const_of(&y, fr, &p.c[c], j, &bytes);
       if (used + bytes > spare) continue;
-      const int64_t g = (int64_t)most_gain[c] - 8 * (bytes + 1);
+      const int64_t g = (int64_t)most_gain[c] - 8 * (bytes + 1) - price * (1 + (bytes - layout_size(numbers)) / 4);
       if (g > most) { most = g; pick = c; pick_bytes = bytes; }
     }
     if (!most) break;
@@ -717,72 +880,77 @@ static void fit(Heap *heap, Widths *u, size_t m, int numbers, int move, int spar
     take(&l, c, cost);
   }
   best->n = (uint8_t)have;
-  if (have) for (int again = 0, better = 1; better && again < AGAIN; again++) {  // each one a bit wider or narrower, with the others as they are
-    better = 0;
-    for (int h = 0; h < have; h++) {
-      for (size_t i = 0; i < m; i++) others[i] = (uint8_t)(u[i].bytes * 8 + SELECT);
-      for (int g = 0; g < have; g++) if (g != h) take(&l, &taken[g], others);
-      const Lines o = { eff, ks, count, others, m };
-      uint64_t now = gain_of(&o, &taken[h]);
-      for (int more = 1; more;) {
-        more = 0;
-        const Candidate c = taken[h];
-        for (int x = 0; x < numbers; x++) for (int y = x; y < numbers; y++) for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) {
-          if (x == y && dy) continue;
-          const int wx = (int)(c.w >> 8 * x & 0xFF), wy = (int)(c.w >> 8 * y & 0xFF);
-          if ((dx && wx == FREE_FIELD) || (dy && wy == FREE_FIELD) || !(dx | dy)) continue;
-          if (wx != FREE_FIELD && (wx + dx < 0 || wx + dx > WIDEST)) continue;
-          if (wy != FREE_FIELD && (wy + dy < 0 || wy + dy > WIDEST)) continue;
-          Candidate q = c; q.w += (uint64_t)(int64_t)dx * (1ull << 8 * x) + (uint64_t)(int64_t)dy * (1ull << 8 * y); q.bits = (uint8_t)(c.bits + dx + dy);
-          const uint64_t g = gain_of(&o, &q);
-          if (g > now) { now = g; taken[h] = q; more = better = 1; }
-        }
+  // each one a bit wider or narrower, with the others as they are, until none gets better
+  for (int h = 0, same = 0, left = top == TOP ? AGAIN * have : 0; same < have && left; h = (h + 1) % have, left--) {
+    for (size_t i = 0; i < m; i++) others[i] = (uint8_t)(u[i].bytes * 8 + SELECT);
+    for (int g = 0; g < have; g++) if (g != h) take(&l, &taken[g], others);
+    same++;
+    for (int more = 1; more;) {
+      more = 0;
+      const Candidate c = taken[h];
+      // only the lines that one of these could take
+      const uint64_t *w = l.w[c.pred], widest = (c.w + (0x0202020202020202ull & ~(c.w >> 5))) | HIGH;   // not a FREE_FIELD
+      size_t n = 0;
+      for (size_t i = 0; i < m; i++) {
+        near_w[n] = w[i]; near_w4[n] = (uint32_t)w[i]; near_k[n] = ks[i]; near_count[n] = count[i]; near_cost[n] = others[i];
+        n += ((widest - w[i]) & HIGH) == HIGH && others[i] + 4 > c.bits && !((ks[i] ^ c.k) & c.mask);
+      }
+      const Lines near = { { near_w, near_w, near_w }, { numbers > 4 ? NULL : near_w4, near_w4, near_w4 }, near_k, near_count, near_cost, n };
+      uint64_t now = gain_of(&near, &c);
+      for (int x = 0; x < numbers; x++) for (int y = x; y < numbers; y++) for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) {
+        if (!dx || (x == y) != !dy) continue;
+        const int wx = (int)(c.w >> 8 * x & 0xFF) + dx, wy = (int)(c.w >> 8 * y & 0xFF) + dy;
+        if (wx < 0 || wx > WIDEST || (dy && (wy < 0 || wy > WIDEST))) continue;    // or it is a FREE_FIELD
+        Candidate q = c; q.w = put_width(q.w, x, (uint64_t)wx); if (dy) q.w = put_width(q.w, y, (uint64_t)wy);
+        q.bits = (uint8_t)(c.bits + dx + dy);
+        const uint64_t g = gain_of(&near, &q);
+        if (g > now) { now = g; taken[h] = q; more = 1; same = 0; }
       }
     }
+    if (!same) same = 1;
   }
   for (size_t i = 0; i < m; i++) cost[i] = (uint8_t)(u[i].bytes * 8 + SELECT);
   for (int h = 0; h < have; h++) take(&l, &taken[h], cost);
   uint64_t now = 8 * (uint64_t)used + 32;
   for (size_t i = 0; i < m; i++) now += (uint64_t)cost[i] * u[i].count;
   if (now >= plain) best->n = best->nc = 0;
+  for (int h = 1; h < have; h++) for (int g = h; g && taken[g].bits < taken[g - 1].bits; g--) { const Candidate c = taken[g]; taken[g] = taken[g - 1]; taken[g - 1] = c; }   // the first one that fits is the best
   for (int h = 0; h < best->n; h++) {
     const Candidate *c = &taken[h]; int none = 0;
     best->pred[h] = c->pred; best->bits[h] = c->bits; best->fast[h] = c->w;
     for (int j = 0; j < numbers; j++) best->w[h][j] = (uint8_t)(c->mask >> 8 * j & 0xFF ? 32 + (unsigned)const_of(best, fr, c, j, &none) : c->w >> 8 * j & 0xFF);
     for (int j = 0; j < numbers; j++) if (best->w[h][j] == 31) best->w[h][j] = 0;
   }
-  release(most_gain); release(cost); release(count); release(eff); release(p.hash); release(p.c);
+  release(most_gain); release(cost); release(count); release(w4); release(eff); release(p.hash); release(p.c);
 }
 
 // The layout for a line, or -1: as bytes. d, v: its differences and numbers, for the constants
 static int pick_layout(const Layouts *y, const Widths *w, int numbers, int move, const int32_t *d, const int32_t *v) {
-  int best = -1, size = w->bytes * 8 + SELECT + 1;
-  for (int h = 0; h < y->n; h++) {
-    if (y->bits[h] >= size || !in_layout(with(w, y->pred[h], move), y->fast[h])) continue;
+  const int size = (int)w->bytes * 8 + SELECT + 1;
+  for (int h = 0; h < y->n && y->bits[h] < size; h++) {
+    if (!in_layout(w->w[y->pred[h]], y->fast[h])) continue;
     int ok = 1;
     if (move == NO_MOVE) for (int j = 0; j < numbers && ok; j++) {
       const int k = y->w[h][j];
       if (!k) ok = !d[j]; else if (k >= 32) ok = (y->abs >> (k - 32) & 1 ? v[j] : d[j]) == y->c[k - 32];
     }
-    if (ok) { best = h; size = y->bits[h]; }
+    if (ok) return h;
   }
-  return best;
+  return -1;
 }
 
-static void line_widths(const int32_t *d, int numbers, int move, const Look *k, Widths *w) {
-  memset(w, 0, sizeof(*w));
-  w->count = 1;
-  for (int j = 0; j < numbers; j++) { w->w |= (uint64_t)width_of(d[j]) << 8 * j; w->bytes += (uint8_t)value_size(d[j]); }
-  if (has_e(move)) w->e = (uint8_t)width_of(minus(d[move >> 3], k->e));
-  for (int p = 1; p < predictors(move); p++) {
-    w->x[p - 1] = (uint8_t)width_of(k->x[p]);
-    w->y[p - 1] = (uint8_t)width_of(k->y[p]);
+static inline void line_widths(const int32_t *d, int numbers, int move, const Look *k, Widths *w) {
+  *w = (Widths){ .count = 1 };
+  for (int j = 0; j < numbers; j++) { w->w[0] |= (uint64_t)width_of(d[j]) << 8 * j; w->bytes += (uint32_t)value_size(d[j]); }
+  if (has_e(move)) w->w[0] = put_width(w->w[0], move >> 3, (uint64_t)width_of(minus(d[move >> 3], k->e)));
+  for (int p = 1; p < predictors((uint8_t)move); p++) {
+    w->w[p] = put_width(w->w[0], move == DRIVER ? 0 : move & 7, (uint64_t)width_of(k->x[p]));
+    if (move != DRIVER) w->w[p] = put_width(w->w[p], (move & 7) + 1, (uint64_t)width_of(k->y[p]));
   }
 }
 
 // The different lines of a text, counted
-#define HASH_WIDTHS(w_) ((uint32_t)(((w_)->w * 0x9E3779B97F4A7C15ull ^ ((w_)->k * 31 + more_of(w_)) * 0xC2B2AE3D27D4EB4Full) >> 32))
-static uint64_t more_of(const Widths *w) { uint64_t m; memcpy(&m, &w->bytes, 8); return m; }     // bytes to y
+static uint32_t hash_widths(const Widths *w) { return (uint32_t)((w->w[0] * 0x9E3779B97F4A7C15ull ^ (w->k * 31 + w->w[1] * 5 + w->w[2] * 3 + w->bytes) * 0xC2B2AE3D27D4EB4Full) >> 32); }
 static int by_value(const void *a, const void *b) { const int32_t x = *(const int32_t*)a, y = *(const int32_t*)b; return (x > y) - (x < y); }
 typedef struct { Widths *u; uint32_t n, *at, size; } Table;
 static void count_widths(Heap *heap, Table *t, const Widths *w) {
@@ -790,12 +958,12 @@ static void count_widths(Heap *heap, Table *t, const Widths *w) {
     const uint32_t size = t->size ? 4 * t->size : 64;
     t->u = bigger(heap, t->u, t->n, size / 2, sizeof(Widths));
     release(t->at); t->at = get(heap, size, sizeof(*t->at)); t->size = size;
-    for (uint32_t i = 0; i < t->n; i++) { uint32_t h = HASH_WIDTHS(&t->u[i]) & (size - 1); while (t->at[h]) h = (h + 1) & (size - 1); t->at[h] = i + 1; }
+    for (uint32_t i = 0; i < t->n; i++) { uint32_t h = hash_widths(&t->u[i]) & (size - 1); while (t->at[h]) h = (h + 1) & (size - 1); t->at[h] = i + 1; }
   }
-  uint32_t h = HASH_WIDTHS(w) & (t->size - 1);
+  uint32_t h = hash_widths(w) & (t->size - 1);
   for (; t->at[h]; h = (h + 1) & (t->size - 1)) {
     Widths *o = &t->u[t->at[h] - 1];
-    if (!memcmp(o, w, 24)) { o->count++; return; }
+    if (!memcmp(o, w, offsetof(Widths, count))) { o->count++; return; }
   }
   t->u[t->n] = *w; t->at[h] = ++t->n;
 }
@@ -837,43 +1005,400 @@ static Frequent *find_frequent(const Plan *p, const File *f) {
   return fr;
 }
 
-typedef struct { Table *t; Frequent *fr; } Study;            // of each text
+static int spare_of(const Text *x) { return RECORD - 8 - x->len - x->numbers - (x->move == DRIVER ? 3 : 0); }   // bytes for layouts and constants
 
-static void study(const Plan *p, const File *f, Study *s) {
-  s->t = get(f->heap, f->texts + 1, sizeof(*s->t));
-  s->fr = find_frequent(p, f);
+// The best layouts for text i, with the lines in t
+static void fit_text(const File *f, Table *t, const Frequent *fr, int32_t i, Layouts *lay) {
+  const Text *x = &f->text[i];
+  const int most = lay->n;
+  uint32_t lines = 0;
+  for (uint32_t k = 0; k < t->n; k++) lines += t->u[k].count;
+  *lay = (Layouts){0};
+  if (!most || lines < 4) return;
+  qsort(t->u, t->n, sizeof(*t->u), by_count);
+  fit(f->heap, t->u, t->n, x->numbers, x->move, spare_of(x), most, TOP, x->move == NO_MOVE ? (int64_t)f->lines / PRICE : 0, fr, lay);
+}
+
+// The layouts of all lines that are no moves. lay[i].n: how many text i may have
+static void fit_others(const Plan *p, const File *f, Layouts *lay) {
+  Table *t = get(f->heap, f->texts + 1, sizeof(*t));
+  const Frequent *fr = find_frequent(p, f);
   Move m; start_moves(&m);
   for (size_t i = 0; i < p->n; i++) {
     const Event *e = &p->e[i];
-    if (e->kind == E_DEFINE) defined(&m, f->text[e->text].move, p->slope);
-    if (e->kind == E_BACK) m.back = e->at;
-    if (e->kind != E_LINE) continue;
     const Text *x = &f->text[e->text];
-    if (!x->numbers) continue;
+    if (e->kind == E_DEFINE) defined(&m, x->move, 0);
+    if (e->kind != E_LINE || !x->numbers || x->move < DRIVER) continue;
     const int32_t *d = p->d + e->at;
-    Look k; Widths w;
-    look(&m, d, x->move, &k);
-    line_widths(d, x->numbers, x->move, &k, &w);
-    go_on(&m, &k, d, x->move);
-    if (x->move == NO_MOVE) for (int j = 0; j < x->numbers; j++) {
-      const Frequent *q = &s->fr[e->text];
-      for (int a = 0; a < 2; a++) for (int g = 0; g < q->n[j][a]; g++) if (q->v[j][a][g] == (a ? p->v : p->d)[e->at + j]) { w.k |= (uint64_t)(g + 1) << (8 * j + 4 * a); break; }
+    const Frequent *q = &fr[e->text];
+    Widths w; Look k = {0};
+    look_back(&m, d, x->move, &k); line_widths(d, x->numbers, x->move, &k, &w); go_on(&m, &k, d, x->move);
+    for (int j = 0; j < x->numbers; j++) for (int a = 0; a < 2; a++)
+      for (int g = 0; g < q->n[j][a]; g++) if (q->v[j][a][g] == (a ? p->v : p->d)[e->at + j]) { w.k |= (uint64_t)(g + 1) << (8 * j + 4 * a); break; }
+    count_widths(f->heap, &t[e->text], &w);
+  }
+  for (int32_t i = 0; i < f->texts; i++) if (f->text[i].move >= DRIVER) fit_text(f, &t[i], &fr[i], i, &lay[i]);
+}
+
+static int best_of(const uint32_t *c, int n) { int b = 0; for (int j = 1; j < n; j++) if (c[j] > c[b]) b = j; return b; }
+
+// ---- the path: for every move, how many moves back the older one is (D), and its set. The most frequent move has several sets of layouts, for
+// walls, infill and so on: each is a template of its own, and they are always there. Marlin's state at a move that we can choose is only (D, set), and
+// a path through these states costs the bits of its moves, and of the records and runs that it starts. best_path() looks for the cheapest one
+
+#define RUN 8              // bits: what a run starts with
+#define BACK_BITS 20       // a BACK record: 2 bytes, and half a byte before it; and it cuts the run
+#define FRONTS 4           // the most D at a time
+#define TRIES 2            // and new ones for a move
+#define EARLY 8            // moves: a D often pays a little before the move where the hash finds it
+#define STRETCH 4096       // the most moves of a path: then only the best D goes on
+#define LOOKS 8            // the last moves of a place that the hash finds
+#define PLACES_BITS 13
+#define VECTORS 16384
+#define SAMPLE_LINES 40000   // what the layouts are chosen from
+#define SAMPLE_PIECE 1000    // in pieces of this many lines
+#define RARE 16            // and a template gets a layout for so many lines of it in there, at least: each takes room from the others
+#define CHUNK 8            // moves that go to a new set together
+#define ROUNDS 3           // to fit the sets, and then choose again
+#define ROUGH 300          // the most different lines that count, while there are not all sets yet
+#define THIN 8             // and then it looks at one of so many chunks
+#define THIN_CHUNK 256
+
+// A move: the widths of its numbers without an older move; where a BACK record before it costs least, and if a run ends there; the D that
+// the hash finds, here and for one of the next moves; and what best_path() chose
+typedef struct { uint64_t w; int32_t dx, dy; uint32_t event, spot; uint16_t winner, early, back; uint8_t bytes, broken, set, bits; } Way;
+typedef struct { size_t from, to; } Range;
+// enter: for each text, the set that comes most often after it; after: for each set, the text that comes most often after it, or -1: the same set
+typedef struct { Layouts y[SETS]; int n; int8_t *enter; int32_t after[SETS]; } Sets;
+// What layouts take, for up to SETS sets of them, 8 bits for each set: fits: for a number and its width, the layouts where there is room for it; older: those
+// for what is left after an older move. bits: for the layouts that take a move, what the smallest one costs; NO_ROOM if there is none
+typedef struct { uint32_t fits[NUMBERS][32], older; uint8_t bits[SETS][256]; } Fits;
+#define NO_ROOM 255
+typedef struct { uint16_t back; int32_t cost[SETS]; } Front;                          // a D, and what the best path to it costs, for each set
+// For each front: from: the set before each set, 2 bits; change: a bit for each set that came by a new D, from the front `best` and its set; before: or from this front
+typedef struct { uint16_t back[FRONTS]; uint8_t before[FRONTS], from[FRONTS], change[FRONTS], best[SETS], set[SETS]; } Trace;
+typedef struct { const Plan *p; const File *f; Sets s; Fits **fits; Way *way; int16_t (*old)[2]; size_t n; Trace *trace; } Search;      // fits: for each text, NULL: it has no layouts
+
+static int line_at(const Plan *p, size_t i) { return i < p->n && p->e[i].kind == E_LINE ? p->e[i].text : -1; }
+// Only X, Y and E of all moves: a number of its own would not be the same in every slot
+static int can_vary(const Text *x) {
+  for (int j = 0; j < x->numbers; j++) if (x->reg[j] == OWN) return 0;
+  return x->move < DRIVER;
+}
+static void add_layouts(Fits *a, int set, const Layouts *y) {
+  for (int h = 0; h < y->n; h++) {
+    const uint32_t bit = 1u << (8 * set + h);
+    for (int j = 0; j < NUMBERS; j++) for (uint64_t w = 0; w <= (y->fast[h] >> 8 * j & 0xFF); w++) a->fits[j][w] |= bit;
+    if (y->pred[h]) a->older |= bit;
+  }
+  for (int m = 0; m < 256; m++) { int h = 0; while (h < y->n && !(m >> h & 1)) h++; a->bits[set][m] = h < y->n ? y->bits[h] : NO_ROOM; }
+}
+
+// What a move costs in each set. any: the layouts that take it without an older move; near: that take it if there is room for the rest of X and Y.
+// plain: as bytes. Before there are layouts (a = NULL) X and Y take as many bits as they need, and one more if they are not 0: a layout is
+// seldom exactly as wide
+typedef struct { const Fits *a; uint32_t near, any; int plain, fixed, X; } Price;
+typedef struct { uint8_t x, y; } Rest;                       // the widths of what is left of X and Y
+static inline int field(int w) { return w + (w > 0); }
+static inline int smaller(int a, int b) { return a < b ? a : b; }
+static inline Price price_of(const Search *q, const Fits *a, const Way *o, const Text *t) {
+  const int X = t->move & 7;
+#define WIDTH(j) ((int)(o->w >> 8 * (j) & 31))
+  Price c = { .a = a, .X = X, .plain = o->bytes * 8 + SELECT };
+  if (!q->fits) {
+    c.fixed = SELECT; for (int j = 0; j < t->numbers; j++) if (j != X && j != X + 1) c.fixed += WIDTH(j);
+    c.plain = c.fixed + field(WIDTH(X)) + field(WIDTH(X + 1));
+  }
+  else if (a) {
+    uint32_t fits = UINT32_MAX;
+    for (int j = 0; j < t->numbers; j++) if (j != X && j != X + 1) fits &= a->fits[j][WIDTH(j)];
+    c.near = fits & a->older; c.any = fits & ~a->older & a->fits[X][WIDTH(X)] & a->fits[X + 1][WIDTH(X + 1)];
+  }
+  return c;
+}
+static inline Rest rest_of(const Search *q, size_t i, uint32_t back) {     // q->old: every move, with PAST zeros before the first one, 16 bits as in Marlin
+  const Way *o = &q->way[i]; const int16_t *old = q->old[i + PAST - back];
+  int32_t x, y; along(o->dx, o->dy, old[0], old[1], &x, &y);
+  return (Rest){ (uint8_t)width_of(x), (uint8_t)width_of(y) };
+}
+// own: in no set, they all cost the same
+static inline void add_bits(const Price *c, Rest r, int own, int32_t *cost) {
+  if (!c->a) { const int b = c->fixed ? smaller(c->plain, c->fixed + field(r.x) + field(r.y)) : c->plain; for (int k = 0; k < SETS; k++) cost[k] += b; return; }
+  const uint32_t m = c->any | (c->near & c->a->fits[c->X][r.x] & c->a->fits[c->X + 1][r.y]);
+  for (int k = 0; k < SETS; k++) cost[k] += smaller(c->a->bits[own ? 0 : k][m >> (own ? 0 : 8 * k) & 0xFF], c->plain);
+}
+
+// by 2 mm (with 3 decimals), and one of 8 directions
+static uint32_t start_hash(uint32_t x, uint32_t y, int32_t dx, int32_t dy) {
+  const int32_t ax = abs(dx), ay = abs(dy);
+  const int way = (ax > ay / 2 ? dx < 0 ? 2 : 1 : 0) + (ay > ax / 2 ? dy < 0 ? 6 : 3 : 0);
+  return ((uint32_t)((int32_t)x >> 11) * 73856093u ^ (uint32_t)((int32_t)y >> 11) * 19349663u ^ (uint32_t)way * 2654435761u) * 2246822519u >> (32 - PLACES_BITS);
+}
+static uint32_t vector_hash(int32_t dx, int32_t dy, int32_t dx0, int32_t dy0) {     // and the move before
+  return ((uint32_t)(dx >> 5) * 2654435761u ^ (uint32_t)(dy >> 5) * 19349663u ^ (uint32_t)(dx0 >> 5) * 73856093u ^ (uint32_t)(dy0 >> 5) * 83492791u) >> 16 & (VECTORS - 1);
+}
+
+// All moves. What is in a Way, but back and set, does not depend on the path
+static void find_ways(Search *q) {
+  const Plan *p = q->p; const File *f = q->f;
+  size_t n = 0, spot = 0;
+  for (size_t j = 0; j < p->n; j++) n += p->e[j].kind == E_LINE && f->text[p->e[j].text].move < DRIVER;
+  Way *way = q->way = get(f->heap, n + 1, sizeof(*way));
+  q->old = get(f->heap, n + PAST, sizeof(*q->old));
+  uint16_t (*start)[LOOKS] = get(f->heap, 1 << PLACES_BITS, sizeof(*start)), *vector = get(f->heap, VECTORS, sizeof(*vector));      // numbers of moves, + 1, their low 16 bits: an older one is only a bad guess
+  uint32_t x = 0, y = 0; int32_t dx0 = 0, dy0 = 0; int cheap = -1;
+  uint8_t then[SLOTS] = {0}, slot = 0;                       // the slot that came last after each; of the line before
+  Move m; start_moves(&m); m.slope = p->slope;
+  n = 0;
+  for (size_t j = 0; j < p->n; j++) {
+    const Event *e = &p->e[j];
+    const Text *t = &f->text[e->text];
+    if (e->kind == E_DEFINE) defined(&m, t->move, p->slope);
+    if (e->kind != E_LINE) continue;
+    const int good = !j || e[-1].kind != E_LINE ? 2 : then[slot] != e->slot;
+    if (good > cheap) { cheap = good; spot = j; }
+    then[slot] = e->slot; slot = e->slot;
+    if (t->move == NO_MOVE) continue;
+    const int32_t *d = p->d + e->at;
+    Look l = {0}; look(&m, d, t->move, &l); go_on(&m, &l, d, t->move);
+    if (t->move == DRIVER) continue;
+    Widths w; line_widths(d, t->numbers, t->move, &l, &w);
+    way[n] = (Way){ .w = w.w[0], .dx = l.dx, .dy = l.dy, .event = (uint32_t)j, .spot = (uint32_t)spot, .back = 4, .bytes = (uint8_t)w.bytes, .broken = cheap > 0 };
+    q->old[n + PAST][0] = (int16_t)l.dx; q->old[n + PAST][1] = (int16_t)l.dy;
+    uint16_t *const at = start[start_hash(x, y, l.dx, l.dy)], *const at2 = &vector[vector_hash(l.dx, l.dy, dx0, dy0)];
+    const int turned = abs(l.dy) > abs(l.dx), longer = turned ? l.dy : l.dx;
+    int most = width_of(l.dx) + width_of(l.dy);
+    for (int a = 0; a <= LOOKS && most; a++) {
+      const uint32_t back = (uint16_t)(n + 1 - (a < LOOKS ? at[a] : *at2));
+      if (back - 1 >= f->heap->window || back > n || width_of(longer - q->old[n + PAST - back][turned]) >= most) continue;     // without a division
+      const Rest r = rest_of(q, n, back);
+      if (r.x + r.y < most) { most = r.x + r.y; way[n].winner = (uint16_t)back; }
     }
-    count_widths(f->heap, &s->t[e->text], &w);
+    // it is often worth it a little earlier too, where the hash did not find it
+    if (way[n].winner && n && way[n].winner != way[n - 1].winner) for (size_t j = n, a = 0; j-- && a < EARLY && way[n].winner <= j; a++) {
+      const Rest r = rest_of(q, j, way[n].winner);
+      if (r.x + r.y >= width_of(way[j].dx) + width_of(way[j].dy)) break;
+      if (!way[j].early) way[j].early = way[n].winner;
+    }
+    memmove(at + 1, at, (LOOKS - 1) * sizeof(*at));
+    at[0] = *at2 = (uint16_t)++n;
+    x += (uint32_t)l.dx; y += (uint32_t)l.dy; dx0 = l.dx; dy0 = l.dy; cheap = -1;
+  }
+  q->n = n;
+  release(vector); release(start);
+}
+
+// The cheapest path for some moves, from where the path of those before ended. fixed: D stays as it is. It is Viterbi's search, but only the best D go on
+#define FAR (1 << 24)      // the cost of a set that is not there
+static void best_path(const Search *q, size_t from, size_t to, int fixed) {
+  const uint32_t window = (uint32_t)q->f->heap->window;
+  const int32_t text = q->p->varied;
+  Way *way = q->way;
+  Front now[FRONTS] = {{ .back = from ? way[from - 1].back : 4 }};
+  int32_t none[SETS], stay[SETS];                            // bits: 0, and what it costs to stay in a set, if its lines name another template as their follower
+  for (int k = 0; k < SETS; k++) {
+    none[k] = k && k >= q->s.n ? FAR : 0; stay[k] = none[k] + (q->s.n && q->s.after[k] >= 0 ? RUN : 0);
+    now[0].cost[k] = none[k] + (from && k != way[from - 1].set ? RUN : 0);
+  }
+  int nf = 1;
+  for (size_t i = from; i < to; i++) {
+    const Way *o = &way[i];
+    Trace *t = &q->trace[i - from];
+    const int32_t here = q->p->e[o->event].text;
+    const int own = !q->s.n || here != text;
+    const Price c = price_of(q, q->fits ? q->fits[here] : NULL, o, &q->f->text[here]);
+    // what each set costs more here: to start a run with this line, and behind it
+    int32_t enter[SETS] = {0}, leave[SETS] = {0}; int inside = 0;
+    if (!own) {
+      const int32_t was = line_at(q->p, o->event - 1ull), next = line_at(q->p, o->event + 1);
+      inside = was == text;
+      if (was >= 0 && !inside) for (int k = 0; k < SETS; k++) enter[k] = q->s.enter[was] == k ? 0 : RUN;
+      if (next >= 0 && next != text) for (int k = 0; k < SETS; k++) leave[k] = q->s.after[k] == next ? 0 : RUN;
+    }
+    // the best way to a new D, for every set; from any set, if it is a line of the sets. The record cuts a run, if none starts here anyway
+    int32_t change[SETS];
+    for (int k = 0; k < SETS; k++) {
+      int b = 0; for (int a = 1; a < nf; a++) if (now[a].cost[k] < now[b].cost[k]) b = a;
+      change[k] = now[b].cost[k]; t->best[k] = (uint8_t)b; t->set[k] = (uint8_t)k;
+    }
+    if (!own) {
+      int b = 0; for (int k = 1; k < SETS; k++) if (change[k] < change[b]) b = k;
+      const int32_t v = change[b]; const uint8_t a = t->best[b];
+      for (int k = 0; k < SETS; k++) { change[k] = v + none[k]; t->best[k] = a; t->set[k] = (uint8_t)b; }
+    }
+    for (int k = 0; k < SETS; k++) change[k] += (fixed ? FAR : BACK_BITS) + (o->broken && !inside ? enter[k] : RUN) + leave[k];
+    Front next[FRONTS + TRIES]; uint8_t before[FRONTS + TRIES] = {0}, by[FRONTS + TRIES]; int32_t key[FRONTS + TRIES], best = INT32_MAX;
+#define KEY(n) smaller(smaller((n).cost[0], (n).cost[1]), smaller((n).cost[2], (n).cost[3]))
+    if (fixed) now[0].back = o->back;
+    for (int a = 0; a < nf; a++) {
+      int32_t *v = now[a].cost; int come = 0xE4, by_change = 0;
+      if (!own) {
+        if (inside) for (int k = 0; k < SETS; k++) v[k] += stay[k];
+        int b = 0; for (int k = 1; k < SETS; k++) if (v[k] < v[b]) b = k;
+        const int32_t limit = v[b] + (inside ? RUN : 0);
+        for (int k = 0; k < SETS; k++) { const int less = v[k] > limit + none[k]; v[k] = less ? limit + none[k] : v[k]; come = less ? (come & ~(3 << 2 * k)) | b << 2 * k : come; }
+      }
+      Front *n = &next[a]; n->back = now[a].back; before[a] = (uint8_t)a;
+      for (int k = 0; k < SETS; k++) { const int32_t u = v[k] + enter[k] + leave[k]; by_change |= (u > change[k]) << k; n->cost[k] = smaller(u, change[k]); }
+      add_bits(&c, rest_of(q, i, n->back), own, n->cost);
+      t->from[a] = (uint8_t)come; by[a] = (uint8_t)by_change;
+      key[a] = KEY(*n); best = smaller(best, key[a]);
+    }
+    // new ones, if they are better for this move than what goes on, even if they do not pay yet
+    int nn = nf;
+    const int32_t far = BACK_BITS + RUN;
+    if (!fixed) {
+      int32_t least[SETS]; memcpy(least, change, sizeof(least)); add_bits(&c, (Rest){ 0, 0 }, own, least);
+      const Front low = { .cost = { least[0], least[1], least[2], least[3] } };
+      if (KEY(low) < best + far) for (int a = 0; a < 4; a++) {
+        const uint16_t back = a == 0 ? o->winner : a == 1 ? o->early : (uint16_t)(now[0].back + (a == 2 ? 1 : -1));      // the layers differ a little
+        int known = back - 1u >= window;
+        for (int k = 0; k < nn; k++) known |= next[k].back == back;
+        if (known) continue;
+        Front n = { .back = back }; memcpy(n.cost, change, sizeof(change));
+        add_bits(&c, rest_of(q, i, back), own, n.cost);
+        const int32_t u = KEY(n);
+        if (u >= best + far) continue;
+        int k = nn - nf < TRIES ? nn++ : nf + TRIES;
+        for (; k > nf && key[k - 1] > u; k--) if (k < nf + TRIES) { key[k] = key[k - 1]; next[k] = next[k - 1]; }
+        if (k < nf + TRIES) { key[k] = u; next[k] = n; }
+      }
+      for (int a = nf; a < nn; a++) { by[a] = 0xFF; best = smaller(best, key[a]); }
+    }
+    // the best ones stay, sorted
+    uint8_t at[FRONTS]; nf = 0;
+    for (int a = 0; a < nn; a++) {
+      if (key[a] >= best + far) continue;
+      int k = nf < FRONTS ? nf++ : FRONTS;
+      for (; k && key[at[k - 1]] > key[a]; k--) if (k < FRONTS) at[k] = at[k - 1];
+      if (k < FRONTS) at[k] = (uint8_t)a;
+    }
+    for (int a = 0; a < nf; a++) {
+      const int b = at[a];
+      now[a].back = t->back[a] = next[b].back; t->before[a] = before[b]; t->change[a] = by[b];
+      for (int k = 0; k < SETS; k++) now[a].cost[k] = next[b].cost[k] - best;
+    }
+  }
+  int a = 0, k = 0; while (to > from && now[0].cost[k]) k++;
+  for (size_t i = to; i-- > from;) {
+    const Trace *t = &q->trace[i - from];
+    way[i].set = (uint8_t)k; way[i].back = t->back[a];
+    if (t->change[a] >> k & 1) { a = t->best[k]; k = t->set[k]; }
+    else { a = t->before[a]; k = t->from[a] >> 2 * k & 3; }
   }
 }
 
-static int spare_of(const Text *x) { return RECORD - 8 - x->len - x->numbers - (x->move == DRIVER ? 3 : 0); }   // bytes for layouts and constants
+// The lines of moves i for fit()
+static Widths widths_at(const Search *q, size_t i, int X) {
+  const Way *o = &q->way[i]; const Rest r = rest_of(q, i, o->back);
+  return (Widths){ .w = { o->w, put_width(put_width(o->w, X, (uint64_t)r.x), X + 1, (uint64_t)r.y) }, .bytes = o->bytes, .count = 1 };
+}
 
-// The best layouts for text i
-static void fit_text(const File *f, const Study *s, int32_t i, Layouts *lay) {
-  const Table *t = &s->t[i];
-  const Text *x = &f->text[i];
-  uint32_t lines = 0;
-  for (uint32_t k = 0; k < t->n; k++) lines += t->u[k].count;
-  if (lines < 4) return;
-  qsort(t->u, t->n, sizeof(*t->u), by_count);
-  fit(f->heap, t->u, t->n, x->numbers, x->move, spare_of(x), &s->fr[i], lay);
+static void find_followers(Search *q, const Range *r, int n) {
+  const File *f = q->f; const int32_t text = q->p->varied; Sets *s = &q->s;
+  uint32_t (*in)[SETS] = get(f->heap, f->texts + 1, sizeof(*in)), (*out)[SETS] = get(f->heap, f->texts + 1, sizeof(*out));
+  for (int a = 0; a < n; a++) for (size_t i = r[a].from; i < r[a].to; i++) {
+    const Way *o = &q->way[i];
+    if (line_at(q->p, o->event) != text) continue;
+    const int32_t was = line_at(q->p, o->event - 1ull), next = line_at(q->p, o->event + 1);
+    if (was >= 0) in[was][o->set]++;
+    if (next >= 0 && (next != text || (i + 1 < r[a].to && o[1].set == o->set))) out[next][o->set]++;
+  }
+  for (int32_t i = 0; i < f->texts; i++) s->enter[i] = (int8_t)best_of(in[i], SETS);
+  for (int k = 0; k < SETS; k++) {
+    int32_t best = text;
+    for (int32_t i = 0; i < f->texts; i++) if (out[i][k] > out[best][k]) best = i;
+    s->after[k] = best == text ? -1 : best;
+  }
+  release(in); release(out);
+}
+
+// Layouts for the moves of each set, and then the best sets again
+static void fit_sets(Search *q, const Range *r, int n, size_t top) {
+  static const Frequent none;
+  const Text *x = &q->f->text[q->p->varied];
+  Table t[SETS] = {{0}};
+  for (int a = 0; a < n; a++) for (size_t i = r[a].from; i < r[a].to; i++)
+    if (q->p->e[q->way[i].event].text == q->p->varied) { const Widths w = widths_at(q, i, x->move & 7); count_widths(q->f->heap, &t[q->way[i].set], &w); }
+  Fits *fits = q->fits[q->p->varied]; *fits = (Fits){0};
+  for (int k = 0; k < q->s.n; k++) {
+    q->s.y[k] = (Layouts){0};
+    if (t[k].n) { qsort(t[k].u, t[k].n, sizeof(*t[k].u), by_count); fit(q->f->heap, t[k].u, t[k].n, x->numbers, x->move, spare_of(x), LAYOUTS, top, 0, &none, &q->s.y[k]); }
+    add_layouts(fits, k, &q->s.y[k]);
+    release(t[k].u); release(t[k].at);
+  }
+  find_followers(q, r, n);
+  for (int a = 0; a < n; a++) best_path(q, r[a].from, r[a].to, 1);
+}
+
+// The sets. Always the one with the most bits is split: its chunks that are above its average are a new one
+static void find_sets(Search *q, const Range *all, int n) {
+  const Text *x = &q->f->text[q->p->varied];
+  Range *r = get(q->f->heap, (size_t)n * (SAMPLE_PIECE / THIN_CHUNK + 1), sizeof(*r)); int m = 0, c = 0;
+  for (int a = 0; a < n; a++) for (size_t i = all[a].from; i < all[a].to; i += THIN_CHUNK)
+    if (c++ % THIN == 0) r[m++] = (Range){ i, i + THIN_CHUNK < all[a].to ? i + THIN_CHUNK : all[a].to };
+  q->s.enter = get(q->f->heap, q->f->texts + 1, 1);
+  for (q->s.n = 1;; q->s.n++) {
+    for (int k = 0; k < ROUNDS; k++) fit_sets(q, r, m, ROUGH);
+    if (q->s.n == q->p->sets) break;
+    uint32_t sum[SETS] = {0}, lines[SETS] = {0};
+    for (int a = 0; a < m; a++) for (size_t i = r[a].from; i < r[a].to; i++) {
+      Way *o = &q->way[i];
+      o->bits = 0;
+      if (q->p->e[o->event].text != q->p->varied) continue;
+      const Price e = price_of(q, q->fits[q->p->varied], o, x);
+      int32_t cost[SETS] = {0}; add_bits(&e, rest_of(q, i, o->back), 0, cost);
+      o->bits = (uint8_t)cost[o->set]; sum[o->set] += o->bits; lines[o->set]++;
+    }
+    const int big = best_of(sum, q->s.n);
+    for (int a = 0; a < m; a++) for (size_t i = r[a].from; i < r[a].to; i += CHUNK) {
+      uint64_t bits = 0, in = 0; const size_t end = i + CHUNK < r[a].to ? i + CHUNK : r[a].to;
+      for (size_t k = i; k < end; k++) if (q->way[k].set == big && q->way[k].bits) { bits += q->way[k].bits; in++; }
+      if (bits * lines[big] > sum[big] * in) for (size_t k = i; k < end; k++) if (q->way[k].set == big) q->way[k].set = (uint8_t)q->s.n;
+    }
+  }
+  release(r);
+  for (int a = 0; a < n; a++) best_path(q, all[a].from, all[a].to, 1);
+  for (int k = 1; k <= ROUNDS; k++) fit_sets(q, all, n, k < ROUNDS ? ROUGH : TOP);
+}
+
+// D and the set of every move, and the layouts of the moves: from pieces of the file, first with a rough price. lay has how many a text may have
+static void find_path(Plan *p, const File *f, Layouts *lay) {
+  static const Frequent none;
+  Search q = { .p = p, .f = f, .trace = get(f->heap, STRETCH, sizeof(Trace)) };
+  find_ways(&q);
+  const int32_t step = f->lines > SAMPLE_LINES ? (int32_t)(f->lines / (SAMPLE_LINES / SAMPLE_PIECE)) + 1 : SAMPLE_PIECE;
+  Range *r = get(f->heap, f->lines / (size_t)step + 1, sizeof(*r)); int n = 0;
+  for (size_t i = 0; i < q.n; i++) {
+    const int32_t line = p->e[q.way[i].event].line;
+    if (line % step >= SAMPLE_PIECE) continue;
+    if (!n || line / step != p->e[q.way[i - 1].event].line / step) r[n++].from = i;
+    r[n - 1].to = i + 1;
+  }
+  Table *t = get(f->heap, f->texts + 1, sizeof(*t));
+  for (int a = 0; a < n; a++) {
+    best_path(&q, r[a].from, r[a].to, 0);
+    for (size_t i = r[a].from; i < r[a].to; i++) {
+      const int32_t text = p->e[q.way[i].event].text; const Widths w = widths_at(&q, i, f->text[text].move & 7);
+      if (!p->sets || text != p->varied) count_widths(f->heap, &t[text], &w);
+    }
+  }
+  q.fits = get(f->heap, f->texts + 1, sizeof(*q.fits));
+  for (int32_t i = 0; i < f->texts; i++) if (f->text[i].move < DRIVER) {
+    const int varied = p->sets && i == p->varied;
+    if (!varied) fit_text(f, &t[i], &none, i, &lay[i]);
+    if (varied || lay[i].n) { q.fits[i] = get(f->heap, 1, sizeof(Fits)); add_layouts(q.fits[i], 0, &lay[i]); }
+  }
+  if (p->sets) find_sets(&q, r, n);
+  for (size_t i = 0; i < q.n; i += STRETCH) best_path(&q, i, i + STRETCH < q.n ? i + STRETCH : q.n, 0);
+  uint16_t back = 4;
+  for (size_t i = 0; i < q.n; i++) {
+    const Way *o = &q.way[i]; Event *e = &p->e[o->event];
+    if (p->sets && e->text == p->varied) { e->slot = (uint8_t)(SLOTS - p->sets + o->set); e->text = f->texts + o->set; }
+    if (o->back != back) p->e[o->spot].k = back = o->back;
+  }
+  if (p->sets) memcpy(lay + f->texts, q.s.y, sizeof(q.s.y));
+  release(q.way); release(q.old); release(q.trace); release(q.fits);
 }
 
 // The bits for all E with this driver. more: the bytes that its own numbers take more, with always the same unit
@@ -890,17 +1415,17 @@ static uint64_t e_bits(const Plan *p, const File *f, int32_t driver, int32_t slo
     const int32_t *d = p->d + e->at;
     if (e->text == driver) {
       const Number *number = &f->number[f->line[e->line].first];
-      int64_t now = number->v;
+      int64_t now = value(number);
       for (int j = number->decimals; j < f->text[driver].decimals && llabs(now) <= MOST; j++) now *= 10;
       const int32_t change = (int32_t)(now - v);
-      Look k; look(&m, &change, DRIVER, &k); go_on(&m, &k, &change, DRIVER);
+      Look k = {0}; look(&m, &change, DRIVER, &k); go_on(&m, &k, &change, DRIVER);
       *more += value_size(change) - value_size(d[0]);
       v = now;
       continue;
     }
     const uint8_t move = f->text[e->text].move;
     if (!has_e(move)) continue;
-    Look k; look(&m, d, move, &k); go_on(&m, &k, d, move);
+    Look k = {0}; look(&m, d, move, &k); go_on(&m, &k, d, move);
     const int32_t rest = minus(d[move >> 3], k.e);
     bits += (uint64_t)(rest ? 1 + bits_of((uint32_t)(rest ^ rest >> 31) | 1) : 1);
     if (slopes && d[move >> 3] > 0 && k.shift < 7) {
@@ -914,7 +1439,7 @@ static uint64_t e_bits(const Plan *p, const File *f, int32_t driver, int32_t slo
 }
 // Does a number in a comment (";WIDTH:0.45") say how far E goes? Then factor = its value * slope + something, and
 // Marlin keeps the factor right without learning it again. Sets that text's move to DRIVER
-static int find_driver(Plan *p, File *f) {
+static void find_driver(Plan *p, File *f) {
   int32_t driver = -1; p->slope = 0;
   int32_t *slopes = get(f->heap, p->n + 1, sizeof(*slopes));
   int64_t none = 0, best = 0, more;
@@ -936,51 +1461,109 @@ static int find_driver(Plan *p, File *f) {
     if (b + 64 < none && b < best) { best = b; driver = c; p->slope = slopes[n / 2]; }
   }
   release(slopes);
-  if (driver < 0) return 0;
-  f->text[driver].move = DRIVER;
-  return 1;
+  if (driver < 0) return;
+  Text *x = &f->text[driver];
+  x->move = DRIVER;
+  uint64_t last = 0;                                         // more than 64 bits are cut off
+  for (size_t i = 0; i < p->n; i++) {                        // its differences again, in this unit
+    const Event *e = &p->e[i];
+    if (e->text != driver) continue;
+    if (e->kind == E_DEFINE) last = 0;
+    if (e->kind != E_LINE) continue;
+    const Number *n = &f->number[f->line[e->line].first];
+    const uint64_t v = (uint64_t)value(n) * (uint64_t)power[x->decimals - n->decimals];
+    p->d[e->at] = (int32_t)(uint32_t)(v - last); last = v;
+  }
 }
 
-// ---- the records
+// ---- the records. Everything above only proposes: which template goes where, which slot a line uses, how far back the older move is. What is
+// written comes from here, and from what Marlin has at that point. A proposal that is not possible there is left out, and its lines go as text:
+// so a wrong plan makes the file bigger, and never wrong
 
-typedef struct { uint8_t *o; uint64_t bits; int n; } Bits;                             // lowest bits first
-static void write_bits(Bits *b, uint32_t v, int n) {
-  b->bits |= (uint64_t)(n < 32 ? v & ((1u << n) - 1) : v) << b->n;
-  for (b->n += n; b->n >= 8; b->n -= 8) { *b->o++ = (uint8_t)b->bits; b->bits >>= 8; }
+typedef struct {                                             // a slot, as Marlin has it
+  int32_t text; const Layouts *y; int from, to;              // text: -1: nothing is there
+  uint8_t follower, format[NUMBERS], want[NUMBERS];          // want: what the format has to be before its next line
+  int64_t own[NUMBERS];
+} Slot_out;
+typedef struct { uint8_t slot; int32_t d[NUMBERS], v[NUMBERS]; } Line_out;
+typedef struct {
+  const File *f; const uint8_t *in; size_t n, at; int32_t line;      // the next line, and where it starts
+  uint8_t *out, *o; size_t cap; uint64_t bits; int nbits;    // lowest bits first
+  size_t text;                                               // where the size of the open TEXT is, or 0
+  Slot_out t[SLOTS]; int64_t xye[3]; Move m;
+  Line_out run[256]; int lines;                              // the lines of the run that is not written yet
+} Out;
+
+static inline void write_bits(Out *b, uint32_t v, int n) {   // n < 32; may write 8 bytes. No branches: how full it is is a surprise
+  b->bits |= (uint64_t)(v & ((1u << n) - 1)) << b->nbits;
+  b->nbits += n;
+  store_8(b->o, b->bits);
+  b->o += b->nbits >> 3; b->bits >>= b->nbits & ~7; b->nbits &= 7;
 }
-static void fill_byte(Bits *b) { if (b->n) { *b->o++ = (uint8_t)b->bits; b->bits = 0; b->n = 0; } }
-static uint8_t *put_const(uint8_t *o, int32_t v, int abs) {
-  for (int k = 0; k < 32; k += 8) *o++ = (uint8_t)(((uint32_t)v << 1 | (uint32_t)abs) >> k);
-  return o;
+static void fill_byte(Out *b) { if (b->nbits) { b->o++; b->bits = 0; b->nbits = 0; } }      // it is there already
+static void make_space(Out *b, size_t need) {
+  const size_t have = (size_t)(b->o - b->out);
+  if (b->cap - have >= need) return;
+  uint8_t *p = realloc(b->out, b->cap = 2 * b->cap + need);
+  if (!p) { free(b->out); longjmp(b->f->heap->none_left, 1); }
+  b->out = p; b->o = p + have;
 }
 
-static void put_line(Bits *o, const int32_t *d, const int32_t *v, const Text *x, const Layouts *y, Move *m) {
-  Look k; Widths w;
+static void put_line(Out *b, const Line_out *l) {
+  Look k = {0}; Widths w;
+  const Slot_out *u = &b->t[l->slot]; const Text *x = &b->f->text[u->text]; const Layouts *y = u->y; const int32_t *d = l->d;
   int h = -1;
   if (!x->numbers) return;
-  look(m, d, x->move, &k);
+  look(&b->m, d, x->move, &k);
   if (y->n) {
+    look_back(&b->m, d, x->move, &k);
     line_widths(d, x->numbers, x->move, &k, &w);
-    h = pick_layout(y, &w, x->numbers, x->move, d, v);
-    write_bits(o, (uint32_t)(h < 0 ? LAYOUTS : h), SELECT);
-    if (h >= 0) {
-      int32_t rest[NUMBERS];
-      const int pred = y->pred[h];
-      memcpy(rest, d, x->numbers * sizeof(*d));
-      if (has_e(x->move)) rest[x->move >> 3] = minus(rest[x->move >> 3], k.e);
-      if (pred && x->move == DRIVER) rest[0] = k.x[pred];
-      else if (pred) { int32_t *xy = rest + (x->move & 7); xy[0] = k.x[pred]; xy[1] = k.y[pred]; }
-      for (int j = 0; j < x->numbers; j++) if (y->w[h][j] && y->w[h][j] < 32) write_bits(o, (uint32_t)rest[j], y->w[h][j]);
-    }
+    h = pick_layout(y, &w, x->numbers, x->move, d, l->v);
+    write_bits(b, (uint32_t)(h < 0 ? LAYOUTS : h), SELECT);
   }
-  go_on(m, &k, d, x->move);
-  if (h < 0) for (int j = 0; j < x->numbers; j++) {
-    int64_t u = d[j], half = 64;
-    int b = 1;
-    while (u < -half || u >= half) { half <<= 7; b++; }
-    for (u += half; b--; u >>= 7) write_bits(o, (uint32_t)((u & 0x7F) | (b ? 0x80 : 0)), 8);
+  if (h >= 0) {
+    int32_t rest[NUMBERS];
+    const int pred = y->pred[h];
+    memcpy(rest, d, sizeof(rest));                           // all of them: faster
+    if (has_e(x->move)) rest[x->move >> 3] = minus(rest[x->move >> 3], k.e);
+    if (pred && x->move == DRIVER) rest[0] = k.x[pred];
+    else if (pred) { int32_t *xy = rest + (x->move & 7); xy[0] = k.x[pred]; xy[1] = k.y[pred]; }
+    for (int j = 0; j < x->numbers; j++) if (y->w[h][j] && y->w[h][j] < 32) write_bits(b, (uint32_t)rest[j], y->w[h][j]);
+  }
+  else for (int j = 0; j < x->numbers; j++) {
+    int64_t v = d[j], half = 64;
+    int n = 1;
+    while (v < -half || v >= half) { half <<= 7; n++; }
+    for (v += half; n--; v >>= 7) write_bits(b, (uint32_t)((v & 0x7F) | (n ? 0x80 : 0)), 8);
+  }
+  go_on(&b->m, &k, d, x->move);
+}
+static void end_run(Out *b) {
+  const int r = b->lines;
+  if (!r) return;
+  make_space(b, 16 + (size_t)r * (1 + 5 * NUMBERS));
+  write_bits(b, (uint32_t)((r > 6 ? 6 : r - 1) << 5 | b->run[0].slot), 8);
+  if (r > 6) write_bits(b, (uint32_t)r, 8);
+  for (int k = 0; k < r; k++) put_line(b, &b->run[k]);
+  b->lines = 0; b->text = 0;
+}
+static void start(Out *b, uint8_t kind) { end_run(b); make_space(b, 2 * RECORD); write_bits(b, kind, 8); fill_byte(b); b->text = 0; }     // a record: what follows is at whole bytes
+
+// The next line, or only its first bytes, as text
+static size_t line_size(const Out *b) {
+  const uint8_t *nl = b->f->line[b->line].len < 1000 ? NULL : memchr(b->in + b->at, '\n', b->n - b->at);
+  return nl ? (size_t)(nl - b->in) + 1 - b->at : b->f->line[b->line].len < 1000 ? b->f->line[b->line].len : b->n - b->at;
+}
+static void put_text(Out *b, size_t len) {
+  end_run(b);
+  for (const uint8_t *s = b->in + b->at; len;) {
+    if (!b->text || b->out[b->text] == RECORD - 4) { start(b, TEXT); b->text = (size_t)(b->o - b->out); *b->o++ = 0; }
+    make_space(b, RECORD);
+    size_t q = RECORD - 4u - b->out[b->text]; if (q > len) q = len;
+    memcpy(b->o, s, q); b->out[b->text] += (uint8_t)q; b->o += q; s += q; len -= q;
   }
 }
+static void put_text_line(Out *b) { put_text(b, line_size(b)); b->at += line_size(b); b->line++; }
 
 // bits 0-3: digits before the '.', TRIM, NO_ZERO, 6: FRESH, 7: not SHARED
 static uint8_t format_byte(uint8_t f) {
@@ -988,86 +1571,123 @@ static uint8_t format_byte(uint8_t f) {
   return (uint8_t)((DIGITS - decimals) | (decimals ? f & (TRIM | NO_ZERO) : 0) | (f & FRESH ? 0x40 : 0) | (f & SHARED ? 0 : 0x80));
 }
 
-static int best_of(const uint32_t *c, int n) { int b = 0; for (int j = 1; j < n; j++) if (c[j] > c[b]) b = j; return b; }
+// May this template be in Marlin? All its limits are here
+static int legal(const Text *x, const Layouts *y, const uint8_t *format, int place) {
+  const int n = x->numbers, layouts = n ? y->n : 0, consts = layouts ? y->nc : 0, driver = x->move == DRIVER, move = x->move < DRIVER;
+  if (x->len > TEXT_SIZE || n > NUMBERS || x->len + 11 * n > LONGEST || layouts > LAYOUTS || consts > (move ? 0 : MOST_CONSTS)) return 0;
+  if (place + room(x, layouts + consts, format) > PLACES) return 0;
+  if (n && x->len + n + (consts > 0) + (driver ? 4 : move) + layouts * layout_size(n) + 4 * consts + 5 > RECORD) return 0;
+  if (driver ? n != 1 : move && ((x->move & 7) + 1 >= n || (x->move >> 3 >= n && x->move >> 3 != NONE))) return 0;
+  int ok = 1, holes = 0;
+  for (int k = 0; k < x->len; k++) {
+    ok &= (x->text[k] == '\n') == (k == x->len - 1);
+    if (x->text[k] != HOLE) continue;
+    ok &= holes < n && (format[holes] & 0x0F) < DIGITS && (!(format[holes] & SHARED) || (k && x->text[k - 1] == x->letter[holes]));    // Marlin knows X, Y and E by the letter
+    holes++;
+  }
+  ok &= holes == n;
+  for (int h = 0; h < layouts; h++) {
+    int bits = SELECT;
+    ok &= y->pred[h] < predictors(x->move);
+    for (int j = 0; j < n; j++) {
+      const int w = y->w[h][j], fixed = w >= 32, fast = (int)(y->fast[h] >> 8 * j & 0xFF);
+      ok &= fixed ? fast == FREE_FIELD && w - 32 < consts : w <= WIDEST && (fast == w || (!w && fast == FREE_FIELD));
+      bits += fixed ? 0 : w;
+    }
+    ok &= y->bits[h] == bits;
+  }
+  return ok;
+}
 
-static void start(Bits *b, uint8_t kind) { write_bits(b, kind, 8); fill_byte(b); }     // of a record: what follows is at whole bytes
+static void put_template(Out *b, int slot, int32_t text, const Layouts *y, const uint8_t *format, int place, int follower, int32_t slope) {
+  const Text *x = &b->f->text[text];
+  const int layouts = x->numbers ? y->n : 0, consts = layouts ? y->nc : 0;
+  if (!legal(x, y, format, place)) return;
+  Slot_out u = { .text = text, .y = y, .from = place, .to = place + room(x, layouts + consts, format), .follower = (uint8_t)follower };
+  memcpy(u.format, format, NUMBERS); memcpy(u.want, format, NUMBERS);
+  start(b, NEW_TEMPLATE);
+  uint8_t *o = b->o;
+  *o++ = (uint8_t)(slot | layouts << 5); *o++ = (uint8_t)place; *o++ = (uint8_t)(follower | (x->move != NO_MOVE) << 5 | (consts > 0) << 6 | (place >> 8) << 7);
+  memcpy(o, x->text, x->len); o += x->len;
+  for (int j = 0; j < x->numbers; j++) *o++ = format_byte(format[j]);
+  if (consts) *o++ = (uint8_t)consts;
+  if (x->move == DRIVER) for (int k = 0; k < 32; k += 8) *o++ = (uint8_t)((uint32_t)slope >> k);
+  else if (x->move != NO_MOVE) *o++ = x->move;
+  for (int h = 0; h < layouts; h++) {
+    uint32_t word = y->pred[h];
+    for (int j = 0; j < x->numbers; j++) { const int w = y->w[h][j]; word |= (uint32_t)(!w ? 14 : w >= 32 ? w - 31 : 32 - w) << (2 + 5 * j); }
+    for (int k = 0; k < layout_size(x->numbers); k++) *o++ = (uint8_t)(word >> 8 * k);
+  }
+  for (int c = 0; c < consts; c++) for (int k = 0; k < 32; k += 8) *o++ = (uint8_t)(((uint32_t)y->c[c] << 1 | (y->abs >> c & 1u)) >> k);
+  b->o = o;
+  for (int k = 0; k < SLOTS; k++) if (b->t[k].text >= 0 && b->t[k].from < u.to && b->t[k].to > u.from) b->t[k].text = -1;
+  b->t[slot] = u;
+  defined(&b->m, x->move, slope);
+}
+
+// The next line with the template in this slot, if Marlin prints it like that; else as text. back: the older move is from now on so many back, 0: as it was
+static void put_next(Out *b, int slot, unsigned back) {
+  const Line *l = &b->f->line[b->line];
+  Slot_out *u = &b->t[slot];
+  const Text *x = &b->f->text[u->text < 0 ? 0 : u->text];
+  const Number *n = b->f->number + l->first;
+  int64_t *at[NUMBERS], v[NUMBERS], d; int top = -1, same = 1;
+  Line_out q; q.slot = (uint8_t)slot;
+  if (back && back <= PAST) { start(b, (uint8_t)(BACK | (back - 1) >> 8)); *b->o++ = (uint8_t)(back - 1); b->m.back = back; }
+  if (u->text < 0 || u->text != l->text) { put_text_line(b); return; }
+  for (int j = 0; j < x->numbers; j++) {
+    const uint8_t c = x->letter[j], format = u->want[j];
+    at[j] = format & SHARED ? &b->xye[c == 'X' ? 0 : c == 'Y' ? 1 : 2] : &u->own[j];
+    int64_t old = *at[j];
+    if ((format & 0x0F) >= DIGITS || (format ^ u->format[j]) & SHARED || !fits(&n[j], format, &v[j])) { put_text_line(b); return; }
+    if (at[j] == &b->xye[2] && old >= 0 && v[j] >= 0 && llabs(v[j] - old) > BIGGEST) { top = (int)(v[j] / TOP_UNIT); old = top * TOP_UNIT + old % TOP_UNIT; }     // its first two digits change first
+    d = old < 0 ? old - v[j] : v[j] - old;                   // more digits, or fewer: Marlin keeps the sign apart
+    if (d > BIGGEST || d < -BIGGEST) { put_text_line(b); return; }
+    q.d[j] = (int32_t)d; q.v[j] = llabs(v[j]) < 1 << 30 ? (int32_t)v[j] : INT32_MIN;
+    same &= format == u->format[j];
+  }
+  if (!same) for (int j = 0; j < x->numbers; j++) if (u->format[j] != u->want[j]) { start(b, NEW_FORMAT); *b->o++ = (uint8_t)(slot | j << 5); *b->o++ = format_byte(u->format[j] = u->want[j]); }
+  if (top >= 0) { start(b, NEW_FORMAT); *b->o++ = 0xE0; *b->o++ = (uint8_t)top; }
+  if (l->skip) put_text(b, l->skip);
+  for (int j = 0; j < x->numbers; j++) *at[j] = u->format[j] & FRESH ? 0 : v[j];
+  if (b->lines == 256 || (b->lines && b->t[b->run[b->lines - 1].slot].follower != slot)) end_run(b);
+  b->run[b->lines++] = q;
+  b->at += line_size(b); b->line++;
+}
 
 static uint8_t *put_records(const Plan *p, const File *f, const Layouts *lay, const uint8_t *in, size_t n, size_t *size) {
-  size_t most = 2 * n + 16;                                  // texts, and a line: a byte, layout, up to 5 bytes for a number
-  for (size_t i = 0; i < p->n; i++) most += p->e[i].kind == E_DEFINE ? RECORD : p->e[i].kind == E_FORMAT ? 4 : 2;
-  // follow: for every definition, the slot that comes most often after it
-  uint8_t *follow = get(f->heap, p->n + 1, 1);
-  uint8_t * const out = malloc(most + 5 * p->nd);            // for the caller: not in the heap
-  if (!out) longjmp(f->heap->none_left, 1);
-  {
-    uint32_t c[SLOTS][SLOTS] = {{0}};
-    size_t def[SLOTS]; memset(def, 0xFF, sizeof(def));
-    for (size_t i = 0; i < p->n; i++) {
-      const Event *e = &p->e[i];
-      if (e->kind == E_DEFINE) {
-        if (def[e->slot] != (size_t)-1) follow[def[e->slot]] = (uint8_t)best_of(c[e->slot], SLOTS);
-        def[e->slot] = i; memset(c[e->slot], 0, sizeof(c[0]));
-      }
-      else if (i && e->kind == E_LINE && e[-1].kind == E_LINE) c[e[-1].slot][e->slot]++;
-    }
-    for (int s = 0; s < SLOTS; s++) if (def[s] != (size_t)-1) follow[def[s]] = (uint8_t)best_of(c[s], SLOTS);
-  }
-  Bits b = { out, 0, 0 };
-  uint8_t *text = NULL;                                      // the size of the open TEXT
-  int now[SLOTS] = {0};
-  Move m; start_moves(&m);
-  size_t at = 0; int32_t line = 0;                           // where that line starts in the input
-  write_bits(&b, START, 8);
+  uint8_t *follow = get(f->heap, p->n + 1, 1);               // for every definition, the slot that comes most often after it
+  Out *b = get(f->heap, 1, sizeof(*b));
+  uint32_t c[SLOTS][SLOTS] = {{0}};
+  size_t def[SLOTS]; for (int s = 0; s < SLOTS; s++) def[s] = p->n;
   for (size_t i = 0; i < p->n; i++) {
     const Event *e = &p->e[i];
-    if (e->kind == E_LINE) {
-      int r = 1;
-      while (r < 256 && i + r < p->n && e[r].kind == E_LINE && e[r].slot == now[e[r - 1].slot]) r++;
-      write_bits(&b, (uint32_t)((r > 6 ? 6 : r - 1) << 5 | e->slot), 8);
-      if (r > 6) write_bits(&b, (uint32_t)r, 8);
-      for (int k = 0; k < r; k++) put_line(&b, p->d + e[k].at, p->v + e[k].at, &f->text[e[k].text], &lay[e[k].text], &m);
-      i += r - 1; text = NULL;
-      continue;
-    }
-    if (e->kind != E_TEXT) text = NULL;
-    if (e->kind == E_FORMAT) { start(&b, NEW_FORMAT); *b.o++ = (uint8_t)(e->slot | e->k << 5); *b.o++ = format_byte(e->format[0]); continue; }
-    if (e->kind == E_BACK) { start(&b, (uint8_t)(BACK | (e->at - 1) >> 8)); *b.o++ = (uint8_t)(e->at - 1); m.back = e->at; continue; }
-    if (e->kind == E_TOP) { start(&b, NEW_FORMAT); *b.o++ = 0xE0; *b.o++ = e->k; continue; }
-    if (e->kind == E_DEFINE) {
-      const Text *x = &f->text[e->text];
-      const Layouts *y = &lay[e->text];
-      const int layouts = x->numbers ? y->n : 0;
-      now[e->slot] = follow[i];
-      start(&b, NEW_TEMPLATE); *b.o++ = (uint8_t)(e->slot | layouts << 5); *b.o++ = (uint8_t)e->place; *b.o++ = (uint8_t)(follow[i] | (x->move != NO_MOVE) << 5 | (layouts && y->nc) << 6 | (e->place >> 8) << 7);
-      memcpy(b.o, x->text, x->len); b.o += x->len;
-      for (int j = 0; j < x->numbers; j++) *b.o++ = format_byte(e->format[j]);
-      if (layouts && y->nc) *b.o++ = y->nc;
-      if (x->move == DRIVER) for (int k = 0; k < 32; k += 8) *b.o++ = (uint8_t)((uint32_t)p->slope >> k);
-      else if (x->move != NO_MOVE) *b.o++ = x->move;
-      defined(&m, x->move, p->slope);
-      for (int h = 0; h < layouts; h++) {
-        uint32_t word = y->pred[h];
-        for (int j = 0; j < x->numbers; j++) {
-          const int w = y->w[h][j];
-          word |= (uint32_t)(!w ? 14 : w >= 32 ? w - 31 : 32 - w) << (2 + 5 * j);
-        }
-        for (int k = 0; k < layout_size(x->numbers); k++) *b.o++ = (uint8_t)(word >> 8 * k);
-      }
-      for (int k = 0; k < y->nc && layouts; k++) b.o = put_const(b.o, y->c[k], y->abs >> k & 1);
-      continue;
-    }
-    for (; line < e->line; line++) at = (size_t)((const uint8_t*)memchr(in + at, '\n', n - at) - in) + 1;
-    const uint8_t *s = in + at, *nl = memchr(s, '\n', n - at);
-    const size_t len = nl ? (size_t)(nl - s) + 1 : n - at;
-    for (size_t j = 0; j < len;) {
-      if (!text || *text == RECORD - 4) { start(&b, TEXT); text = b.o; *b.o++ = 0; }
-      size_t q = RECORD - 4u - *text; if (q > len - j) q = len - j;
-      memcpy(b.o, s + j, q); *text += (uint8_t)q; b.o += q; j += q;
+    if (e->kind == E_DEFINE) { follow[def[e->slot]] = (uint8_t)best_of(c[e->slot], SLOTS); def[e->slot] = i; memset(c[e->slot], 0, sizeof(c[0])); }
+    else if (i && e->kind == E_LINE && !e->k && e[-1].kind == E_LINE) c[e[-1].slot][e->slot]++;
+  }
+  for (int s = 0; s < SLOTS; s++) follow[def[s]] = (uint8_t)best_of(c[s], SLOTS);
+  b->f = f; b->in = in; b->n = n;
+  start_moves(&b->m);
+  for (int k = 0; k < SLOTS; k++) b->t[k].text = -1;
+  make_space(b, n / 8 + 64);
+  write_bits(b, START, 8);
+  for (size_t i = 0; i < p->n; i++) {
+    const Event *e = &p->e[i];
+    const int32_t text = e->text < f->texts ? e->text : p->varied;     // one of the sets
+    if (e->kind == E_DEFINE) put_template(b, e->slot, text, &lay[e->text], e->format, e->place, follow[i], p->slope);
+    else if (e->kind == E_FORMAT) { for (int k = 0; k < SLOTS; k++) if (k == e->slot || (text == p->varied && b->t[k].text == text)) b->t[k].want[e->k] = e->format[0]; }
+    else if ((size_t)e->line < f->lines) {
+      while (b->line < e->line) put_text_line(b);            // every line is written, and in its order
+      if (b->line == e->line && e->kind == E_LINE) put_next(b, e->slot, e->k);
+      else if (b->line == e->line) put_text_line(b);
     }
   }
-  release(follow);
-  if (b.n) { write_bits(&b, NOTHING, 8 - b.n); }
-  *size = (size_t)(b.o - out);
+  while ((size_t)b->line < f->lines) put_text_line(b);
+  end_run(b); make_space(b, 16);
+  write_bits(b, NOTHING, -b->nbits & 7);
+  *size = (size_t)(b->o - b->out);
+  uint8_t *out = b->out;
+  release(follow); release(b);
   return out;
 }
 
@@ -1088,185 +1708,51 @@ static uint8_t *find_relative(const File *f) {
     const Line *l = &f->line[i];
     if (l->text < 0 || !has_e(f->text[l->text].move)) continue;
     const Number *n = &f->number[l->first + (f->text[l->text].move >> 3)];
-    int64_t e = n->v;
-    for (int k = n->decimals; k < 6; k++) e *= 10;
+    const int64_t e = value(n) * power[n->decimals < 6 ? 6 - n->decimals : 0];
     if (e > 0) { if (e < last) down++; else up++; last = e; }
   }
   return relative;
 }
 
-// ---- the ring: how many moves back the older move is, for every move. A search over time: each state is a distance D, and a change of
-// D costs HINT bits. The candidates for D come from hashes of the old moves: by where they started, and by their vector and the
-// one before. Then BACK records go in front of the moves where D changes.
-// The most states; new D for each move; old moves looked at for each hash
-#define BEAM 6
-#define FOUND 4
-#define LOOKS 8
-#define HINT 26            // what a change of D costs: the record, and the run that it cuts
-#define HSIZE 65536
-typedef struct { uint32_t event; int32_t dx, dy, x, y; } Mv;
-typedef struct { uint32_t cost; uint16_t back, from; } State;
-typedef struct { uint16_t back, from; } Step;
-
-static uint32_t cell_hash(int32_t x, int32_t y) { return ((uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u) >> 16 & (HSIZE - 1); }
-static uint32_t vector_hash(const Mv *m, const Mv *before) {
-  return ((uint32_t)(m->dx >> 5) * 2654435761u ^ (uint32_t)(m->dy >> 5) * 19349663u ^ (uint32_t)(before->dx >> 5) * 73856093u ^ (uint32_t)(before->dy >> 5) * 83492791u) >> 16 & (HSIZE - 1);
+// How many sets there is room for. What they push out is measured, with plans for the sample; what they save is known only later, so it is
+// what they usually do. 0: only the template itself
+static int how_many_sets(const File *f, const Layouts *lay, const uint8_t *relative, int32_t varied) {
+  static const int saves[SETS + 1] = { 0, 0, 16, 24, 30 };    // 1/16 bits for each of its lines
+  File g = *f; Plan p = { .heap = f->heap, .varied = varied, .sets = SETS + 1 };
+  g.line = get(f->heap, f->lines + 1, sizeof(Line));
+  int64_t bits = INT64_MAX, more;                            // more: with one set more
+  do {
+    more = bits; p.sets--;
+    memcpy(g.line, f->line, f->lines * sizeof(Line));        // make_plan() leaves marks
+    make_plan(&p, &g, lay, relative);
+    bits = (int64_t)f->text[varied].count * -saves[p.sets] / 16 + p.sets * 8 * RECORD;
+    for (size_t i = 0; i < p.n; i++) {
+      const Event *e = &p.e[i];
+      if (e->kind == E_TEXT) bits += 8 * f->line[e->line].len;
+      if (e->kind == E_DEFINE) bits += 8 * define_bytes(&f->text[e->text], &lay[e->text]);
+    }
+  } while (bits <= more && p.sets > 1);
+  release(g.line); release(p.e); release(p.d); release(p.v);
+  if (bits > more) p.sets++;
+  return p.sets > 1 ? p.sets : 0;
 }
 
-// What a move costs: `plain` without the ring, and with a D whose vector is off by wx, wy bits: n layouts that would
-// take it, worked out once, so that each D is only a few comparisons. n = 255: there are no layouts yet
-typedef struct { int32_t dx, dy; uint8_t plain, least, n, wx[LAYOUTS], wy[LAYOUTS], bits[LAYOUTS]; } Cost;
-static void costs(Cost *c, const Mv *m, const Widths *w, const Text *x, const Layouts *lay) {
-  const int X = x->move & 7;
-  c->dx = m->dx; c->dy = m->dy; c->n = 0;
-  const uint64_t u = with(w, 0, x->move);          // E predicted
-  int best = w->bytes * 8 + (lay && lay->n ? SELECT : 0), least;
-  if (lay) {
-    for (int k = 0; k < lay->n; k++) if (!lay->pred[k] && lay->bits[k] < best && in_layout(u, lay->fast[k])) best = lay->bits[k];
-    least = best;
-    for (int k = 0; k < lay->n; k++) {
-      if (!lay->pred[k] || lay->bits[k] >= best || !in_layout(put_width(put_width(u, X, 0), X + 1, 0), lay->fast[k])) continue;
-      c->wx[c->n] = lay->w[k][X]; c->wy[c->n] = lay->w[k][X + 1]; c->bits[c->n++] = lay->bits[k];
-      if (lay->bits[k] < least) least = lay->bits[k];
-    }
-  }
-  else {
-    int fixed = SELECT;
-    for (int j = 0; j < x->numbers; j++) if (j != X && j != X + 1) fixed += u >> 8 * j & 0xFF;
-    const int bits = fixed + (int)(u >> 8 * X & 0xFF) + (int)(u >> 8 * (X + 1) & 0xFF);
-    if (bits < best) best = bits;
-    c->n = 255; c->wx[0] = (uint8_t)fixed;
-    least = fixed + 4 < best ? fixed + 4 : best;
-  }
-  c->plain = (uint8_t)best; c->least = (uint8_t)least;
-}
-static inline int back_cost(const Cost *c, const Mv *m, size_t i, uint32_t d) {
-  if (!c->n) return c->plain;
-  int32_t hx = 0, hy = 0;
-  if (d <= i) { hx = (int16_t)m[i - d].dx; hy = (int16_t)m[i - d].dy; }
-  int32_t x, y; along(c->dx, c->dy, hx, hy, &x, &y);
-  const int wx = width_of(x), wy = width_of(y);
-  int best = c->plain;
-  if (c->n == 255) { const int b = c->wx[0] + wx + wy; return b < best ? b : best; }
-  for (int k = 0; k < c->n; k++) if (wx <= c->wx[k] && wy <= c->wy[k] && c->bits[k] < best) best = c->bits[k];
-  return best;
-}
-
-typedef struct { uint32_t d, score, far; } Found;
-static void found(Found *c, int *nc, const Mv *m, size_t i, uint32_t j) {
-  const uint32_t d = (uint32_t)(i - j);
-  for (int k = 0; k < *nc; k++) if (c[k].d == d) return;
-  int32_t x, y; along(m[i].dx, m[i].dy, (int16_t)m[j].dx, (int16_t)m[j].dy, &x, &y);
-  const uint32_t score = (uint32_t)(width_of(x) + width_of(y));
-  const uint32_t far = (uint32_t)llabs((int64_t)m[j].x - m[i].x) + (uint32_t)llabs((int64_t)m[j].y - m[i].y);
-  int at = *nc;
-  if (at == FOUND) {
-    at = 0;
-    for (int k = 1; k < FOUND; k++) if (c[k].score > c[at].score || (c[k].score == c[at].score && c[k].far > c[at].far)) at = k;
-    if (score > c[at].score || (score == c[at].score && far >= c[at].far)) return;
-  }
-  else (*nc)++;
-  c[at] = (Found){ d, score, far };
-}
-
-static uint32_t now_best(const State *s, int n) { uint32_t b = s[0].cost; for (int k = 1; k < n; k++) if (s[k].cost < b) b = s[k].cost; return b; }
-
-// lay: NULL before there are layouts
-static void choose_back(Plan *p, const File *f, const Layouts *lay) {
-  const size_t window = f->heap->window;
-  size_t n = 0;                                          // moves
-  for (size_t i = 0; i < p->n; i++) n += p->e[i].kind == E_LINE && f->text[p->e[i].text].move < DRIVER;
-  Mv *m = get(f->heap, n + 1, sizeof(*m));
-  int32_t *head = get(f->heap, 2 * HSIZE, sizeof(*head)), *head2 = head + HSIZE;     // of moves, + 1
-  int32_t *next = get(f->heap, 2 * (n + 1), sizeof(*next)), *next2 = next + n + 1;
-  Step *s = get(f->heap, (n + 1) * BEAM, sizeof(*s));
-  State before[BEAM] = {{0}};                            // of the move before, sorted: the best first
-  int nb = 0;
-  size_t i = 0;
-  Move move; start_moves(&move);
-  uint32_t x = 0, y = 0;
-  for (size_t j = 0; j < p->n; j++) {
-    const Event *e = &p->e[j];
-    if (e->kind == E_DEFINE) defined(&move, f->text[e->text].move, p->slope);
-    if (e->kind != E_LINE) continue;
-    const int32_t text = e->text;
-    const Text *t = &f->text[text];
-    if (t->move == NO_MOVE) continue;
-    const int32_t *d = p->d + e->at;
-    Look look_; Widths w;
-    look(&move, d, t->move, &look_);
-    go_on(&move, &look_, d, t->move);
-    if (t->move == DRIVER) continue;
-    line_widths(d, t->numbers, t->move, &look_, &w);
-    m[i].event = (uint32_t)j; m[i].dx = look_.dx; m[i].dy = look_.dy; m[i].x = (int32_t)x; m[i].y = (int32_t)y;
-    x += (uint32_t)look_.dx; y += (uint32_t)look_.dy;
-    Cost c1;
-    costs(&c1, &m[i], &w, t, lay ? &lay[text] : NULL);
-    const int32_t cx = m[i].x >> 10, cy = m[i].y >> 10;
-    State now[BEAM + FOUND + 2]; int nn = 0;
-    if (!i) now[nn++] = (State){ 0, 4, 0 };
-    int reached = 0;                                     // a state that no other D can beat here
-    for (int a = 0; a < nb; a++) {
-      const int k = back_cost(&c1, m, i, before[a].back);
-      reached |= k <= c1.least && before[a].cost < before[0].cost + HINT;
-      now[nn++] = (State){ before[a].cost + (uint32_t)k, before[a].back, (uint16_t)a };
-    }
-    if (!reached && c1.n && c1.least < c1.plain && (!nb || now_best(now, nn) >= before[0].cost + c1.least + 1)) {
-      Found c[FOUND]; int nc = 0;
-      const int sx = m[i].x >> 9 & 1 ? 1 : -1, sy = m[i].y >> 9 & 1 ? 1 : -1;     // the 4 nearest cells
-      for (int a = 0; a < 4; a++) {
-        int looked = 0;
-        for (int32_t j = head[cell_hash(cx + (a & 1 ? sx : 0), cy + (a & 2 ? sy : 0))] - 1; j >= 0 && i - (size_t)j <= window && looked < LOOKS; j = next[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j);
-      }
-      int looked = 0;
-      if (i) for (int32_t j = head2[vector_hash(&m[i], &m[i - 1])] - 1; j >= 0 && i - (size_t)j <= window && looked < LOOKS; j = next2[j] - 1, looked++) found(c, &nc, m, i, (uint32_t)j);
-      for (int a = 0; a < nc + 2; a++) {                 // and one more or less than the best D: the layers differ a little
-        const uint32_t d = a < nc ? c[a].d : nb ? before[0].back + (a == nc ? 1u : -1u) : 0;
-        if (!d || d > window || d > i) continue;
-        int k = 0; while (k < nn && now[k].back != d) k++;
-        const uint32_t total = (nb ? before[0].cost : 0) + HINT + (uint32_t)back_cost(&c1, m, i, d);
-        if (k == nn) now[nn++] = (State){ total, (uint16_t)d, 0 };
-        else if (total < now[k].cost) { now[k].cost = total; now[k].from = 0; }
-      }
-    }
-    const int keep = nn < BEAM ? nn : BEAM;
-    for (int a = 0; a < keep; a++) {
-      int best = a; for (int b = a + 1; b < nn; b++) if (now[b].cost < now[best].cost) best = b;
-      const State o = now[a]; now[a] = now[best]; now[best] = o;
-      before[a] = now[a]; s[i * BEAM + (size_t)a] = (Step){ now[a].back, now[a].from };
-    }
-    nb = keep;
-    const uint32_t h = cell_hash(cx, cy); next[i] = head[h]; head[h] = (int32_t)i + 1;
-    if (i) { const uint32_t h2 = vector_hash(&m[i], &m[i - 1]); next2[i] = head2[h2]; head2[h2] = (int32_t)i + 1; }
-    i++;
-  }
-  // back through the states, then the events again, with the changes of D
-  uint16_t *back = get(f->heap, n + 1, sizeof(*back));
-  for (size_t i = n, at = 0; i--;) { back[i] = s[i * BEAM + at].back; at = s[i * BEAM + at].from; }
-  Event *out = get(f->heap, p->n + n + 1, sizeof(*out));
-  size_t o = 0, at = 0; uint32_t d = 4;
-  for (size_t i = 0; i < p->n; i++) {
-    if (at < n && m[at].event == i) {
-      if (back[at] != d) { d = back[at]; out[o].kind = E_BACK; out[o++].at = d; }
-      at++;
-    }
-    out[o++] = p->e[i];
-  }
-  release(p->e); p->e = out; p->n = p->cap = o;
-  release(back); release(s); release(next); release(head); release(m);
-}
-
-#define SAMPLE_LINES 40000   // what encode() looks at to choose the layouts
-#define SAMPLE_PIECE 1000    // in pieces of this many lines
-// The layouts come from a sample of the lines, then once through the file
+// The layouts of most lines come from a sample; those of the moves later, from a sample that knows their older moves
 static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
   if (setjmp(heap->none_left)) return NULL;
   File f = {0}, g;
-  Plan p = {0}, q = {0};
+  Plan p = { .varied = -1 }, q = p;
   f.heap = p.heap = q.heap = heap;
-  read_file(&f, in, n);
-  const uint8_t *relative = find_relative(&f), *some = relative;
+  const uint8_t *relative = read_file(&f, in, n), *some = relative;
   g = f;
+  Layouts *lay = get(heap, f.texts + SETS, sizeof(*lay));
+  for (int32_t i = 0; i < f.texts; i++) {                    // the room for them, if a sample has 4 lines or more of it
+    const Text *x = &f.text[i];
+    const uint64_t lines = f.lines > SAMPLE_LINES ? (uint64_t)x->count * SAMPLE_LINES / f.lines : x->count;      // in a sample
+    int most = x->numbers * LAYOUTS > CELLS ? CELLS / x->numbers : LAYOUTS;
+    while (most > 1 && lines < (uint64_t)most * RARE) most--;
+    if (x->numbers && lines >= 4) lay[i].n = (uint8_t)most;
+  }
   if (f.lines > SAMPLE_LINES + SAMPLE_LINES / 4) {
     const size_t pieces = SAMPLE_LINES / SAMPLE_PIECE, step = (f.lines - SAMPLE_PIECE) / (pieces - 1);
     uint8_t *r = get(heap, SAMPLE_LINES + 1, 1);
@@ -1278,17 +1764,19 @@ static uint8_t *encode(Heap *heap, const uint8_t *in, size_t n, size_t *size) {
     some = r;
     link_lines(&g);
   }
-  Layouts *lay = get(heap, f.texts + 1, sizeof(*lay));
   make_plan(&p, &g, lay, some);
-  if (find_driver(&p, &g)) make_plan(&p, &g, lay, some);
+  find_driver(&p, &g);
   q.slope = p.slope;
-  choose_back(&p, &g, NULL);
-  Study s;
-  study(&p, &g, &s);
-  for (int32_t i = 0; i < g.texts; i++) fit_text(&g, &s, i, &lay[i]);
+  fit_others(&p, &g, lay);
+  for (int32_t i = 0; i < f.texts; i++) if (lay[i].n && can_vary(&f.text[i]) && (q.varied < 0 || f.text[i].count > f.text[q.varied].count)) q.varied = i;
+  if (q.varied >= 0) {
+    f.text = g.text = bigger(heap, f.text, f.texts, f.texts + SETS, sizeof(Text));
+    for (int k = 0; k < SETS; k++) f.text[f.texts + k] = f.text[q.varied];
+    q.sets = how_many_sets(&g, lay, some, q.varied);
+  }
   release(p.d); release(p.v); release(p.e);
   make_plan(&q, &f, lay, relative);
-  choose_back(&q, &f, lay);
+  find_path(&q, &f, lay);
   return put_records(&q, &f, lay, in, n, size);
 }
 
@@ -1304,64 +1792,191 @@ uint8_t *gcode_delta_encode(const uint8_t *in, size_t n, int low_ram, size_t *si
 
 // ---- the decoder, written from the description of the format and not from Marlin's code: it has to find the errors here
 
+#define BLOCK 16384                      // the text goes out, or is compared, in pieces of about this size
+#define LINE_ROOM 160                    // more than a line, or a TEXT record, can have
 typedef struct {
   int from, to;                          // its place in Marlin's memory
-  uint8_t used, follower, layouts, len, numbers, move, pred[LAYOUTS], constants, text[TEXT_SIZE], format[NUMBERS], w[LAYOUTS][NUMBERS], shared[NUMBERS];   // w: as in Layouts
-  int32_t c[13];
-  int64_t last[NUMBERS];
+  uint8_t used, follower, layouts, len, numbers, move, pred[LAYOUTS], format[NUMBERS];
+  uint8_t w[LAYOUTS][NUMBERS], restart[LAYOUTS];   // the widths, 0 for a constant; a bit for each number that is new, not a difference
+  int32_t constant[LAYOUTS][NUMBERS];    // or 0
+  uint8_t text[TEXT_SIZE + 8], end[NUMBERS + 1];   // without the HOLEs: number k comes at end[k]
+  int64_t last[NUMBERS], *at[NUMBERS];   // at: where the last value of each number is, here or in xye
 } Slot;
 
 static int format_ok(uint8_t f) { return (f & 0x0F) >= 1 && (f & 0x0F) <= (f & 0x10 ? DIGITS - 1 : DIGITS); }
 
-static size_t print_number(int64_t v, uint8_t format, uint8_t *to) {
-  uint8_t digit[DIGITS];
-  const int point = format & 0x0F, trim = format & 0x10, no_zero = format & 0x20;
-  int decimals = DIGITS - point, first = 0;
-  size_t n = 0;
-  if (v < 0) { to[n++] = '-'; v = -v; }
-  for (int k = DIGITS; k--; v /= 10) digit[k] = (uint8_t)('0' + v % 10);
-  while (first < point && digit[first] == '0') first++;
-  if (first == point && !no_zero) first--;
-  if (trim) while (decimals && digit[point + decimals - 1] == '0') decimals--;
-  if (first == point && !decimals && trim) { to[n++] = '0'; return n; }
-  while (first < point) to[n++] = digit[first++];
-  if (decimals) { to[n++] = '.'; memcpy(to + n, digit + point, decimals); n += decimals; }
-  return n;
+// The next bits of in[0..n), 57 or more of them; 0 behind the end
+static inline uint64_t peek(const uint8_t *in, size_t n, size_t bit) {
+  const size_t i = bit >> 3;
+  uint64_t v = 0;
+  if (i < n && n - i >= 8) v = load_8(in + i);
+  else for (size_t k = i; k < n; k++) v |= (uint64_t)in[k] << 8 * (k - i);
+  return v >> (bit & 7);
 }
 
-size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+// Up to 12 characters; it may write 24
+static inline uint8_t *print_number(int64_t number, uint8_t format, uint8_t *to) {
+  static const uint32_t power[9] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000 };
+  const int point = format & 0x0F, trim = format & 0x10, no_zero = format & 0x20;
+  int end = DIGITS, first = 0;                     // of the 10 digits these are written: first to end - 1
+  *to = '-'; to += number < 0;
+  const uint64_t all = (uint64_t)(number < 0 ? -number : number);
+  const uint32_t high = all < TOP_UNIT ? 0 : (uint32_t)(all / TOP_UNIT), low = (uint32_t)(all - high * (uint64_t)TOP_UNIT);
+  // the 8 digits of low, by halves: 4 and 4, 2 each, 1 each; the first one is the lowest byte
+  uint64_t v = low / 10000 | (uint64_t)(low % 10000) << 32;
+  uint64_t tens = (v * 5243 >> 19) & 0x7F0000007Full;
+  v = tens | (v - tens * 100) << 16;
+  tens = (v * 103 >> 10) & 0xF000F000F000Full;
+  v = tens | (v - tens * 10) << 8;
+  if (trim) {                                      // no zeros at the end
+    const uint32_t last = (uint32_t)(v >> 32);
+    end -= last ? (32 - bits_of(last)) >> 3 : 4;
+    if (!last) while (end > 2 && !(v >> 8 * (end - 3) & 0xFF)) end--;
+    if (end < point) end = point;
+  }
+  v += 0x3030303030303030ull;
+  if (!high && point >= 2) {
+    const int about = bits_of(low | 1) * 1233 >> 12;
+    first = DIGITS - about - (low >= power[about]);       // the digits of low: about, or one more
+    if (first >= point) first = no_zero ? point : point - 1;
+    if (first == point && end == point) { *to = '0'; return to + (trim != 0); }
+    if (first < 2) { *to++ = '0'; first = 2; }            // 2 digits before the '.', and only one is needed
+    store_8(to, v >> 8 * (first - 2)); to += point - first;
+    if (end == point) return to;
+    *to = '.'; store_8(to + 1, v >> 8 * (point - 2));
+    return to + 1 + end - point;
+  }
+  uint8_t digit[2 * DIGITS] = { (uint8_t)('0' + high / 10), (uint8_t)('0' + high % 10) };
+  store_8(digit + 2, v);
+  while (first < point && digit[first] == '0') first++;
+  if (first == point && !no_zero) first--;
+  if (trim) while (end > point && digit[end - 1] == '0') end--;
+  if (first == point && end == point) { *to = '0'; return to + (trim != 0); }
+  memcpy(to, digit + first, DIGITS); to += point - first;
+  if (end == point) return to;
+  *to = '.'; memcpy(to + 1, digit + point, DIGITS);
+  return to + 1 + end - point;
+}
+
+// Decode in[0..n): into out[0..size), or only compare with text[0..size) if there is no out
+static size_t decode(const uint8_t *in, size_t n, uint8_t *out, const uint8_t *text, size_t size) {
   const size_t BAD = (size_t)-1;
   Slot t[SLOTS];
   int64_t xye[3] = {0};
-  int32_t past[PAST][2];
+  int16_t past[PAST][2];
   int back = 4; uint32_t moves = 0;
   memset(past, 0, sizeof(past));                   // the last moves, a ring: move k is at k % PAST
   uint32_t factor = 0, base = 0, drive = 0, drive_then = 0, step = 0, slope = 0;
-  size_t i = 0, o = 0;
-  uint8_t c;
+  size_t i = 0, done = 0;
+  uint8_t c, block[BLOCK + LINE_ROOM], *o = block;
   memset(t, 0, sizeof(t));
 #define NEXT(c) do { if (i == n) return BAD; c = in[i++]; } while (0)
-#define BITS(v, w) do { v = 0; for (int j_ = 0; j_ < (w); j_++, bit++) { if (bit >> 3 >= n) return BAD; v |= (uint32_t)(in[bit >> 3] >> (bit & 7) & 1) << j_; } } while (0)
-#define PUT(c) do { if (o == cap) return BAD; out[o++] = (uint8_t)(c); } while (0)
+#define FLUSH() do { \
+    const size_t k_ = (size_t)(o - block); \
+    if (k_ > size - done) return BAD; \
+    if (out) memcpy(out + done, block, k_); else if (memcmp(text + done, block, k_)) return BAD; \
+    done += k_; o = block; } while (0)
   NEXT(c);
   if (c != START) return BAD;
+  const size_t end = n * 8;
   size_t bit = i * 8;                    // the lines are here; the other records at i, and that is a whole byte
-  while (bit < n * 8) {
-    uint32_t record;
-    if (n * 8 - bit < 8) {                // the end
-      const int left = (int)(n * 8 - bit);
-      BITS(record, left);
-      if (record != (1u << left) - 1) return BAD;
+  while (bit < end) {
+    uint32_t record = (uint32_t)peek(in, n, bit) & 0xFF;
+    if (end - bit < 8) {                 // the end
+      if (record != (1u << (end - bit)) - 1) return BAD;
       break;
     }
-    BITS(record, 8);
+    bit += 8;
+    if (record < 0xE0) {                 // lines
+      int left = (int)(record >> 5) + 1;
+      if (left == 7) { left = (int)(peek(in, n, bit) & 0xFF); bit += 8; if (!left) left = 256; }
+      if (bit > end) return BAD;
+      for (const Slot *u = &t[record & 31]; left--; u = &t[u->follower]) {
+        int32_t d[NUMBERS];
+        int layout = LAYOUTS;
+        if (!u->used) return BAD;
+        if (u->numbers && u->layouts) { layout = (int)(peek(in, n, bit) & 7); bit += SELECT; }
+        const int fields = layout < u->layouts;
+        if (fields) {
+          for (int k = 0; k < u->numbers; k++) {
+            const int w = u->w[layout][k];
+            const int32_t sign = 1 << w >> 1;
+            d[k] = (((int32_t)peek(in, n, bit) & ((1 << w) - 1)) ^ sign) - sign + u->constant[layout][k];
+            bit += (size_t)w;
+          }
+          if (u->restart[layout]) for (int k = 0; k < u->numbers; k++) if (u->restart[layout] >> k & 1) *u->at[k] = 0;
+        }
+        else for (int k = 0; k < u->numbers; k++) {
+          int64_t sum = 0, unit = 1;
+          uint32_t v;
+          do {
+            if (unit == (int64_t)1 << 35) return BAD;
+            v = (uint32_t)peek(in, n, bit); bit += 8;
+            sum += (v & 0x7F) * unit; unit *= 128;
+          } while (v & 0x80);
+          sum -= unit / 2;
+          if (sum < INT32_MIN || sum > INT32_MAX) return BAD;
+          d[k] = (int32_t)sum;
+        }
+        if (bit > end) return BAD;
+        const int pred = fields ? u->pred[layout] : 0;
+        if (u->move == DRIVER) {
+          if (pred) d[0] = pred & 1 ? plus(d[0], (int32_t)step) : minus(d[0], (int32_t)step);
+          step = (uint32_t)d[0]; drive += step;
+          factor = base + (uint32_t)((int32_t)((drive - drive_then) * slope) >> 16);
+        }
+        else if (u->move != NO_MOVE) {
+          int32_t *x = &d[u->move & 7];
+          if (pred) {
+            const int16_t *old = past[(moves - (uint32_t)back) % PAST];
+            const int turned = abs(old[1]) > abs(old[0]), longer = old[turned], other = old[!turned];
+            const int32_t first = x[0];
+            int32_t second = x[1];
+            if (longer) second = plus(second, (int32_t)((uint32_t)first * (uint32_t)other) / longer);
+            x[turned] = plus(first, longer); x[!turned] = plus(second, other);
+          }
+          const int32_t dx = x[0], dy = x[1];
+          past[moves % PAST][0] = (int16_t)dx; past[moves++ % PAST][1] = (int16_t)dy;
+          if (u->move >> 3 != NONE) {
+            int32_t *e = &d[u->move >> 3];
+            uint32_t shift;
+            const uint32_t length = get_length(dx, dy, &shift);
+            const int32_t guess = (int32_t)(((length * factor >> shift) + 2048) >> 12);
+            if (fields) *e = plus(*e, guess);
+            const int32_t now = *e, off = minus(now, guess);
+            if (off < -8 || off > 7) {
+              if (!now) factor = 0;
+              if (now > 0 && shift < 10) factor = ((uint32_t)now << 12 << shift) / length;
+              base = factor; drive_then = drive;
+            }
+          }
+        }
+        int from = 0;
+        for (int k = 0; k <= u->numbers; k++) {        // the text up to each number, or to the end
+          const int len = u->end[k] - from;
+          memcpy(o, u->text + from, 8);
+          if (len > 8) memcpy(o + 8, u->text + from + 8, (size_t)len - 8);
+          o += len; from += len;
+          if (k == u->numbers) break;
+          int64_t *last = u->at[k];
+          if (d[k] > INT32_MAX - 9999) return BAD;     // the encoder keeps to BIGGEST
+          const int64_t v = *last + (*last < 0 ? -(int64_t)d[k] : d[k]);
+          if (v > MOST || v < -MOST) return BAD;
+          o = print_number(v, u->format[k], o);
+          *last = u->format[k] & 0x40 ? 0 : v;
+        }
+        if (o - block >= BLOCK) FLUSH();
+      }
+      continue;
+    }
     i = (bit + 7) >> 3;
-    if (record == NOTHING) { bit = (bit - 8) / 8 * 8 + 8; continue; }
+    if (record == NOTHING) { bit = bit / 8 * 8; continue; }
     if (record == TEXT) {
       NEXT(c);
-      if (c > n - i || c > cap - o || c > RECORD - 4) return BAD;
-      memcpy(out + o, in + i, c);
+      if (c > n - i || c > RECORD - 4) return BAD;
+      memcpy(o, in + i, c);
       i += c; o += c;
+      if (o - block >= BLOCK) FLUSH();
     }
     else if (record == NEW_FORMAT) {
       uint8_t s;
@@ -1370,37 +1985,40 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
         if (xye[2] < 0) return BAD;
         c &= 0x7F;
         xye[2] = xye[2] % TOP_UNIT + (c > 99 ? c - 100 : c) * TOP_UNIT;
-        bit = i * 8;
-        continue;
       }
-      Slot *u = &t[s & 31];
-      if (!u->used || s >> 5 >= u->numbers || !format_ok(c)) return BAD;
-      u->format[s >> 5] = (uint8_t)((u->format[s >> 5] & 0x80) | (c & 0x7F));
+      else {
+        Slot *u = &t[s & 31];
+        if (!u->used || s >> 5 >= u->numbers || !format_ok(c)) return BAD;
+        u->format[s >> 5] = (uint8_t)((u->format[s >> 5] & 0x80) | (c & 0x7F));
+      }
     }
     else if (record == NEW_TEMPLATE) {
       Slot u;
-      uint8_t s, place;
+      uint8_t s, place, letter = 0, constants = 0, which[LAYOUTS][NUMBERS];
       int own = 0;
       memset(&u, 0, sizeof(u));
       NEXT(s); NEXT(place); NEXT(u.follower);
       u.layouts = s >> 5; s &= 31;
       const int is_move = u.follower >> 5 & 1;
       const size_t start = i;
-      int size = 0;
-      uint8_t text[TEXT_SIZE];
-      do { if (size == TEXT_SIZE) return BAD; NEXT(c); text[size++] = c; } while (c != '\n');
-      memcpy(u.text, text, size); u.len = (uint8_t)size;
-      for (int k = 0; k < size; k++) if (text[k] == HOLE) {
-        if (u.numbers == NUMBERS) return BAD;
-        const uint8_t letter = k ? text[k - 1] : 0;
-        u.shared[u.numbers++] = letter == 'X' ? 0 : letter == 'Y' ? 1 : 2;
-      }
-      if (u.len - u.numbers + 12 * u.numbers > LONGEST) return BAD;
+      do {
+        if (i - start == TEXT_SIZE) return BAD;
+        NEXT(c);
+        if (c == HOLE) {
+          if (u.numbers == NUMBERS) return BAD;
+          u.at[u.numbers] = &xye[letter == 'X' ? 0 : letter == 'Y' ? 1 : 2];
+          u.end[u.numbers++] = u.len;
+        }
+        else u.text[u.len++] = c;
+        letter = c;
+      } while (c != '\n');
+      u.end[u.numbers] = u.len;
+      if (u.len + 12 * u.numbers > LONGEST) return BAD;
       u.move = NO_MOVE;
-      for (int k = 0; k < u.numbers; k++) { NEXT(c); if (!format_ok(c)) return BAD; u.format[k] = c; own += c >> 7; }
-      if (u.follower & 0x40) { NEXT(u.constants); if (u.constants > 13) return BAD; }
+      for (int k = 0; k < u.numbers; k++) { NEXT(c); if (!format_ok(c)) return BAD; u.format[k] = c; if (c & 0x80) { own++; u.at[k] = &t[s].last[k]; } }
+      if (u.follower & 0x40) { NEXT(constants); if (constants > 13) return BAD; }
       if (u.numbers) {
-        if (is_move && u.numbers > 1 && u.constants) return BAD;
+        if (is_move && u.numbers > 1 && constants) return BAD;
         if (is_move && u.numbers == 1) {
           u.move = DRIVER; drive = step = slope = 0;
           for (int k = 0; k < 32; k += 8) { NEXT(c); slope |= (uint32_t)c << k; }
@@ -1412,113 +2030,35 @@ size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
           u.pred[h] = word & 3;
           for (int k = 0; k < u.numbers; k++) {
             const int w = word >> (2 + 5 * k) & 31;
-            if (w < 14 && (!w || w > u.constants)) return BAD;
-            u.w[h][k] = (uint8_t)(w == 14 ? 0 : w < 14 ? 31 + w : 32 - w);
+            if (w < 14 && (!w || w > constants)) return BAD;
+            which[h][k] = (uint8_t)(w < 14 ? w : 0);
+            u.w[h][k] = (uint8_t)(w > 14 ? 32 - w : 0);
           }
         }
-        for (int k = 0; k < u.constants; k++) {
+        for (int x = 1; x <= constants; x++) {
           uint32_t v = 0;
           for (int j = 0; j < 32; j += 8) { NEXT(c); v |= (uint32_t)c << j; }
-          u.c[k] = (int32_t)v;
+          for (int h = 0; h < u.layouts; h++) for (int k = 0; k < u.numbers; k++)
+            if (which[h][k] == x) { u.constant[h][k] = (int32_t)v >> 1; u.restart[h] |= (uint8_t)((v & 1) << k); }
         }
         if (i - start + 5 > RECORD) return BAD;
       }
       u.from = place | (u.follower & 0x80) << 1;
-      u.to = u.from + 1 + u.constants + u.layouts + u.numbers + (u.len - u.numbers + 3) / 4 + 4 * own;
+      u.to = u.from + 1 + constants + u.layouts + u.numbers + (u.len + 3) / 4 + 4 * own;
       if (u.to > PLACES) return BAD;
       for (int k = 0; k < SLOTS; k++) if (t[k].from < u.to && t[k].to > u.from) t[k].used = 0;
       u.used = 1; u.follower &= 31;
       t[s] = u;
     }
     else if (record >= BACK && record < BACK + 8) { NEXT(c); back = (int)((record - BACK) << 8 | c) + 1; }
-    else if (record >= 0xE0) return BAD;
-    else {
-     uint32_t v;
-     int left = (record >> 5) + 1;
-     if (left == 7) { BITS(v, 8); left = v ? (int)v : 256; }
-     for (int s = record & 31; left--; s = t[s].follower) {
-      Slot *u = &t[s];
-      int64_t d[NUMBERS];
-      int layout = -1;
-      if (!u->used) return BAD;
-      if (u->numbers && u->layouts) {
-        BITS(v, SELECT);
-        layout = v < u->layouts ? (int)v : -1;
-      }
-      if (layout >= 0) {
-        for (int k = 0; k < u->numbers; k++) {
-          const int w = u->w[layout][k];
-          if (!w || w >= 32) {
-            const int32_t constant = w ? u->c[w - 32] : 0;
-            if (constant & 1) *(u->format[k] & 0x80 ? &u->last[k] : &xye[u->shared[k]]) = 0;
-            d[k] = constant >> 1;
-            continue;
-          }
-          BITS(v, w);
-          d[k] = v >> (w - 1) ? (int32_t)v - (1 << w) : (int32_t)v;
-        }
-      }
-      else for (int k = 0; k < u->numbers; k++) {
-        int64_t sum = 0, unit = 1;
-        do {
-          if (unit == (int64_t)1 << 35) return BAD;
-          BITS(v, 8);
-          sum += (v & 0x7F) * unit; unit *= 128;
-        } while (v & 0x80);
-        d[k] = sum - unit / 2;
-        if (d[k] < INT32_MIN || d[k] > INT32_MAX) return BAD;
-      }
-      if (u->move == DRIVER) {
-        const int pred = layout >= 0 ? u->pred[layout] : 0;
-        if (pred) d[0] = pred & 1 ? plus((int32_t)d[0], (int32_t)step) : minus((int32_t)d[0], (int32_t)step);
-        step = (uint32_t)d[0]; drive += step;
-        factor = base + (uint32_t)((int32_t)((drive - drive_then) * slope) >> 16);
-      }
-      else if (u->move != NO_MOVE) {
-        int64_t *x = &d[u->move & 7], *y = x + 1;
-        const int pred = layout >= 0 ? u->pred[layout] : 0;
-        if (pred) {
-          #define OLD(k, c) ((int16_t)past[(moves - (k)) % PAST][c])
-          int32_t a[2], first = (int32_t)*x, second = (int32_t)*y;
-          for (int c = 0; c < 2; c++) a[c] = OLD(back, c);
-          const int turned = abs(a[1]) > abs(a[0]);
-          if (a[turned]) second = plus(second, (int32_t)((uint32_t)first * (uint32_t)a[!turned]) / a[turned]);
-          x[turned] = plus(first, a[turned]); x[!turned] = plus(second, a[!turned]);
-        }
-        const int32_t dx = (int32_t)*x, dy = (int32_t)*y;
-        past[moves % PAST][0] = dx; past[moves++ % PAST][1] = dy;
-       if (u->move >> 3 != NONE) {
-        int64_t *e = &d[u->move >> 3];
-        uint32_t shift;
-        const uint32_t length = get_length(dx, dy, &shift);
-        const int32_t guess = (int32_t)(((length * factor >> shift) + 2048) >> 12);
-        if (layout >= 0) *e = plus((int32_t)*e, guess);
-        const int32_t now = (int32_t)*e, off = minus(now, guess);
-        if (!now && (off < -8 || off > 7)) factor = 0;
-        if (now > 0 && (off < -8 || off > 7) && shift < 10) factor = ((uint32_t)now << 12 << shift) / length;
-        if (off < -8 || off > 7) { base = factor; drive_then = drive; }
-       }
-      }
-      for (int p = 0, k = 0; p < u->len; p++) {
-        if (u->text[p] != HOLE) { PUT(u->text[p]); continue; }
-        int64_t *last = u->format[k] & 0x80 ? &u->last[k] : &xye[u->shared[k]];
-        if (d[k] > INT32_MAX - 9999) return BAD;                 // the encoder keeps to BIGGEST
-        *last += *last < 0 ? -d[k] : d[k];
-        if (*last > 9999999999 || *last < -9999999999) return BAD;
-        uint8_t text[DIGITS + 3];
-        const size_t len = print_number(*last, u->format[k], text);
-        if (len > cap - o) return BAD;
-        memcpy(out + o, text, len);
-        o += len;
-        if (u->format[k] & 0x40) *last = 0;
-        k++;
-      }
-     }
-     continue;
-    }
+    else return BAD;
     bit = i * 8;
   }
+  FLUSH();
 #undef NEXT
-#undef PUT
-  return o;
+#undef FLUSH
+  return done;
 }
+
+size_t gcode_delta_decode(const uint8_t *in, size_t n, uint8_t *out, size_t cap) { return decode(in, n, out, NULL, cap); }
+int gcode_delta_check(const uint8_t *in, size_t n, const uint8_t *text, size_t size) { return decode(in, n, NULL, text, size) == size; }
