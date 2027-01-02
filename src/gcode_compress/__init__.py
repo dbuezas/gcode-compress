@@ -6,14 +6,14 @@ the OPEN packet and sends the data as it is. Marlin decodes it while it writes t
 the original G-code byte for byte.
 
 G-code delta (gcode_delta.h): each line becomes a template (the line without its numbers) and the differences of its
-numbers, for a move also to one of the last 2048 moves. Heatshrink (LZSS) is for a Marlin without G-code delta.
+numbers, for a move also to one of the last 1872 moves. Heatshrink (LZSS) is for a Marlin without G-code delta.
 
 Before it returns, compress() decodes the data the way Marlin does and compares it with the original: a bug in
 an encoder must stop the upload, not spoil a print.
 """
 from . import _native as _codec
 
-__version__ = '0.6.2'
+__version__ = '0.7.0'
 
 MAGIC = b'\x00GC'
 HEADER_SIZE = 7
@@ -36,7 +36,7 @@ def compress(text, compressor='delta', low_ram=False):
   # then decode it the way Marlin does
   if compressor == 'delta':
     data = _codec.delta_encode(text, bool(low_ram))
-    same = _codec.delta_check(data, text)
+    same = _codec.delta_check(data, text, bool(low_ram))
   else:
     data = _codec.heatshrink_encode(text, WINDOW, LOOKAHEAD)
     same = _codec.heatshrink_decode(data, WINDOW, LOOKAHEAD, len(text)) == text

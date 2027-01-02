@@ -16,7 +16,7 @@ This needs a C compiler. Install again after every change in the C code. GitHub 
 
 ## Changes to the G-code delta
 
-- **The format belongs to Marlin.** Printers decode it already, so a change needs Marlin's decoder first. An encoder may write only what [`gcode_delta.h`](src/gcode_compress/gcode_delta.h) describes.
+- **The format belongs to Marlin.** Printers decode it already, so a change needs Marlin's decoder first. An encoder may write only what [`gcode_delta.h`](src/gcode_compress/gcode_delta.h) describes. If the format changes, so does its first byte, and Marlin refuses the files that it cannot read. Most ideas do not need that: the data says itself what the templates are, and which widths the numbers have.
 - **Never send a wrong file.** `compress()` decodes its own output and compares it with the input. That decoder is written from the description, and shares almost nothing with the encoder, so that it finds its errors.
 - **Every bug gets a test** with the smallest input that shows it.
 - **Measure size and time on many files**, from different slicers and with real profiles: walls, infill, supports, arcs, vase mode, several objects. A tiny change moves single files by about 1% up or down, so judge the mean. Give both figures, and the lines of code that they cost.

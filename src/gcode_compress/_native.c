@@ -49,11 +49,11 @@ static PyObject *delta_decode(PyObject *self, PyObject *args) {
 }
 
 static PyObject *delta_check(PyObject *self, PyObject *args) {
-  const uint8_t *in, *text; Py_ssize_t n, size;
-  if (!PyArg_ParseTuple(args, "y#y#", &in, &n, &text, &size)) return NULL;
+  const uint8_t *in, *text; Py_ssize_t n, size; int low_ram;
+  if (!PyArg_ParseTuple(args, "y#y#p", &in, &n, &text, &size, &low_ram)) return NULL;
   int ok;
   Py_BEGIN_ALLOW_THREADS
-  ok = gcode_delta_check(in, (size_t)n, text, (size_t)size);
+  ok = gcode_delta_check(in, (size_t)n, text, (size_t)size, low_ram);
   Py_END_ALLOW_THREADS
   return PyBool_FromLong(ok);
 }
@@ -87,7 +87,7 @@ static PyObject *hs_decode(PyObject *self, PyObject *args) {
 static PyMethodDef methods[] = {
   {"delta_encode", delta_encode, METH_VARARGS, "delta_encode(data, low_ram) -> G-code delta data"},
   {"delta_decode", delta_decode, METH_VARARGS, "delta_decode(data, max) -> G-code, None if bad or longer than max"},
-  {"delta_check", delta_check, METH_VARARGS, "delta_check(data, text) -> does data decode to text?"},
+  {"delta_check", delta_check, METH_VARARGS, "delta_check(data, text, low_ram) -> does data decode to text?"},
   {"heatshrink_encode", hs_encode, METH_VARARGS, "heatshrink_encode(data, window, lookahead) -> bytes"},
   {"heatshrink_decode", hs_decode, METH_VARARGS, "heatshrink_decode(data, window, lookahead, max) -> bytes, None if longer than max"},
   {NULL, NULL, 0, NULL}

@@ -72,21 +72,42 @@ def test_low_ram():
   assert len(delta(text)) < 0.4 * len(delta(text, low_ram=True))
 
 
+# the stream of bits behind the first byte: (value, how many bits), the lowest first
+def bits(*fields, start=0xe8):
+  v = n = 0
+  for x, k in fields: v |= x << n; n += k
+  return bytes([start]) + v.to_bytes((n + 7) // 8, 'little')
+
+
+ESCAPE, END = (3, 2), ((3, 2), (0, 2))
+def text(s): return ESCAPE, (2, 2), (len(s), 5), *((c, 7) for c in s)
+
+
+def test_records():
+  assert delta(b'') == bits(*END)
+  assert delta(b'M84\nG28') == bits(*text(b'M84\nG28'), *END)           # text, no '\n' at the end
+  assert len(delta(b'G28\n' * 1000)) < 300                             # a template, then a bit for each line
+
+
 def test_bad_data_is_none():
-  assert _native.delta_decode(b'\xe7\x05', 100) is None                   # slot 5 has no template
-  assert _native.delta_decode(b'\xe7\xe2\x32' + b'x' * 50, 10) is None    # more than fits
-  assert _native.delta_decode(b'\xe7\xe0\x00\x00\x00\x00G28', 100) is None  # a template that stops
-  assert _native.delta_decode(b'\xe6\xe2\x01\n', 100) is None            # the format of version 0.5
-  assert _native.delta_decode(b'\xe7\xf0', 100) is None                   # no such record
-  assert _native.delta_decode(b'\xe7\xe5\x00', 100) is None               # nor this one
-  assert _native.delta_decode(b'\xd3', 100) is None                       # no such format
+  decode = _native.delta_decode
+  assert decode(bits(*text(b'G28\n'), *END), 100) == b'G28\n'
+  assert decode(bits(*text(b'G28\n'), *END), 3) is None                  # more than fits
+  assert decode(bits(*text(b'G28\n')), 100) is None                      # no end
+  assert decode(bits(*text(b'G28\n'), *END, start=0xe7), 100) is None    # the format of version 0.6
+  assert decode(b'', 100) is None
+  assert decode(bits((1, 2), (1871, 11), *END), 100) == b''              # the oldest move
+  assert decode(bits((1, 2), (1872, 11), *END), 100) is None             # older than Marlin keeps
+  assert decode(bits(ESCAPE, (1, 2), (1900, 11), (4, 5), (0, 32), *END), 100) == b''    # the end of the memory
+  assert decode(bits(ESCAPE, (1, 2), (1901, 11), (4, 5), (0, 32), *END), 100) is None   # behind it
   assert _native.heatshrink_decode(b'\xff' * 100, 8, 4, 10) is None
 
 
-def test_delta_records():
-  assert delta(b'') == b'\xe7'
-  assert len(delta(b'M84\nG28')) < 14                                  # text, no '\n' at the end
-  assert len(delta(b'G28\n' * 1000)) < 60                                 # a template, then runs
+def test_low_ram_is_checked():
+  check = _native.delta_check
+  for back, low in ((4, True), (5, False)):
+    data = bits((1, 2), (back - 1, 11), *END)
+    assert check(data, b'', False) and check(data, b'', True) == low
 
 
 def test_lines_side_by_side():
@@ -145,6 +166,18 @@ def test_random_lines(seed):
   delta(text, seed % 5 == 0)
 
 
+# absolute E that goes on and on: more digits than Marlin's numbers have, so the first ones are text
+@pytest.mark.parametrize('low_ram', [False, True])
+@pytest.mark.parametrize('decimals', [5, 6])
+def test_big_absolute_e(decimals, low_ram):
+  r, e, out = random.Random(3), 0, []
+  for _ in range(6000):
+    e += r.randint(0, 3 * 10 ** decimals)
+    out.append(b'G1 X%.3f Y%.3f E%.*f\n' % (r.randrange(200000) / 1000, r.randrange(200000) / 1000, decimals, e / 10 ** decimals))
+  text = b''.join(out)
+  assert len(delta(text, low_ram)) < 0.45 * len(text)
+
+
 def test_format():
   assert compress(TEXT) == b'\0GCN\0\0\1' + _native.delta_encode(TEXT, False)
   assert compress(TEXT, low_ram=True) == b'\0GCN\0\0\1' + _native.delta_encode(TEXT, True)
@@ -183,7 +216,7 @@ def test_a_set_of_layouts_without_lines(low_ram):
 
 def test_long_lines_of_short_numbers():      # they once took 100 times as long
   text = (b'1 ' * 400 + b'\n') * 1000
-  assert _native.delta_check(_native.delta_encode(text, False), text)
+  assert _native.delta_check(_native.delta_encode(text, False), text, False)
 
 
 def test_a_negative_size():
