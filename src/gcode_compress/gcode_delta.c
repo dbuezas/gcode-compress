@@ -51,10 +51,17 @@ static int bits_of(uint32_t v) {                                // 1 + the highe
 #endif
 }
 
+static inline int lowest_bit(uint32_t v) {                      // v > 0
+#ifdef _MSC_VER
+  unsigned long k; _BitScanForward(&k, v); return (int)k;
+#else
+  return __builtin_ctz(v);
+#endif
+}
+
 static inline int first_byte(uint64_t v) {                      // the lowest byte with its high bit; the others are 0 or 0x80 too; v > 0
 #ifdef _MSC_VER
-  unsigned long k; if (_BitScanForward(&k, (uint32_t)v)) return (int)k >> 3;
-  _BitScanForward(&k, (uint32_t)(v >> 32)); return 4 + ((int)k >> 3);
+  return (uint32_t)v ? lowest_bit((uint32_t)v) >> 3 : 4 + (lowest_bit((uint32_t)(v >> 32)) >> 3);
 #else
   return __builtin_ctzll(v) >> 3;
 #endif
@@ -1208,7 +1215,7 @@ static inline Rest rest_of(const Search *q, size_t i, uint32_t back) {     // q-
 static inline void add_bits(const Price *c, Rest r, int own, int32_t *cost) {
   if (!c->a) { const int b = c->fixed ? smaller(c->plain, c->fixed + field(r.x) + field(r.y)) : c->plain; for (int k = 0; k < SETS; k++) cost[k] += b; return; }
   const uint64_t m = c->any | (c->near & c->a->fits[c->X][r.x] & c->a->fits[c->X + 1][r.y]);
-  for (int k = 0; k < SETS; k++) { const int s = own ? 0 : k; cost[k] += smaller(c->a->bits[s][__builtin_ctzll((m >> ROOM * s & 0xFFFF) | 1 << ROOM)], c->plain + c->a->bytes[s]); }
+  for (int k = 0; k < SETS; k++) { const int s = own ? 0 : k; cost[k] += smaller(c->a->bits[s][lowest_bit((uint32_t)(m >> ROOM * s & 0xFFFF) | 1u << ROOM)], c->plain + c->a->bytes[s]); }
 }
 
 // by 2 mm (with 3 decimals), and one of 8 directions
