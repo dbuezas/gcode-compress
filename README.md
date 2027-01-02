@@ -115,11 +115,9 @@ import gcode_compress
 data = gcode_compress.compress(open('a.gcode', 'rb').read())   # default: G-code delta
 ```
 
-## Making a release
+## Contributing
 
-1. Set the version in `src/gcode_compress/__init__.py` and `orca/gcode-compress.py`.
-2. Push a tag `vX.Y.Z`. The `wheels` workflow builds and tests the wheels on every platform and publishes them
-   to PyPI (trusted publishing: set up once on pypi.org for this repo, environment `pypi`).
+How to build, test, change and release it: [CONTRIBUTING.md](https://github.com/dbuezas/gcode-compress/blob/main/CONTRIBUTING.md).
 
 ## License
 
